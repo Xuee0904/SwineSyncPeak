@@ -1,6 +1,6 @@
 import express from 'express';
 import { supabaseAdmin } from '../supabaseClient.js';
-import { verifyAuth, verifyAdmin } from '../middleware/auth.js';
+import { verifyAuth, verifyAdmin, invalidateAuthCacheForUser } from '../middleware/auth.js';
 
 const router = express.Router();
 
@@ -144,6 +144,7 @@ router.put('/api/admin/users/:id', verifyAdmin, async (req, res) => {
     });
 
     if (error) throw error;
+    invalidateAuthCacheForUser(id);
 
     let creatorName = 'Admin System';
     if (typeof creator === 'string' && creator.trim() !== '') {

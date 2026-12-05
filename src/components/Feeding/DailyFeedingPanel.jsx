@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   Leaf, Check, Pencil, X, Loader2, ChevronUp, ChevronDown, Undo2
 } from 'lucide-react';
@@ -6,6 +6,33 @@ import { toast } from '../../utils/toast';
 import { supabase } from '../../supabaseClient';
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || '';
+
+function formatMissedDatePill(dateStr, todayStr) {
+  if (!dateStr) return '';
+  const targetMs = new Date(`${dateStr}T12:00:00+08:00`).getTime();
+  if (isNaN(targetMs)) return dateStr;
+  if (todayStr) {
+    const todayMs = new Date(`${todayStr}T12:00:00+08:00`).getTime();
+    if (Math.round((todayMs - targetMs) / 86400000) === 1) return 'Yesterday';
+  }
+  return new Intl.DateTimeFormat('en-US', {
+    month: 'short',
+    day: 'numeric',
+    timeZone: 'Asia/Manila',
+  }).format(new Date(targetMs));
+}
+
+function formatFullDateLabel(dateStr) {
+  if (!dateStr) return '';
+  const targetMs = new Date(`${dateStr}T12:00:00+08:00`).getTime();
+  if (isNaN(targetMs)) return dateStr;
+  return new Intl.DateTimeFormat('en-US', {
+    weekday: 'short',
+    month: 'short',
+    day: 'numeric',
+    timeZone: 'Asia/Manila',
+  }).format(new Date(targetMs));
+}
 
 const formatKg = (val) => {
   const num = Number(val) || 0;
@@ -25,7 +52,23 @@ const getAvailableFeedKg = (item) => {
 };
 
 export default function DailyFeedingPanel({ variant = 'dashboard', onUpdated, title = "Today's Feeding", isAdmin = true }) {
-  const [data, setData] = useState({ batches: [], breeder_summary: null });
+  const [selectedDate, setSelectedDate] = useState(() => {
+    try {
+      const target = sessionStorage.getItem('swinesync_target_feed_date') || '';
+      if (target) sessionStorage.removeItem('swinesync_target_feed_date');
+      return target;
+    } catch {
+      return '';
+    }
+  });
+  const [data, setData] = useState({
+    batches: [],
+    breeder_summary: null,
+    missed_days: [],
+    selected_date: '',
+    today_date: '',
+    is_past_date: false,
+  });
   const [feedItems, setFeedItems] = useState([]);
   const [loading, setLoading] = useState(true);
   const [isCollapsed, setIsCollapsed] = useState(false);
@@ -36,6 +79,9 @@ export default function DailyFeedingPanel({ variant = 'dashboard', onUpdated, ti
   const [bulkFeeding, setBulkFeeding] = useState(false);
   const [undoingId, setUndoingId] = useState(null);
   const [undoingBreeder, setUndoingBreeder] = useState(false);
+  const [skippingId, setSkippingId] = useState(null);
+  const [dateSwitching, setDateSwitching] = useState(false);
+  const latestRequestedDateRef = useRef(selectedDate);
 
   // Multi-phase smooth feeding transition:
   // Phase 1: in-place green confirmation ('confirm' ~900ms)
@@ -67,31 +113,46 @@ export default function DailyFeedingPanel({ variant = 'dashboard', onUpdated, ti
     return saved ? parseFloat(saved) : 2.0;
   });
 
-  const fetchFeedingData = async () => {
+  const hasLoadedInventoryRef = useRef(false);
+
+  const fetchFeedingData = async (targetDate = selectedDate, { includeInventory = !hasLoadedInventoryRef.current } = {}) => {
     try {
-      const [batchesRes, invRes] = await Promise.all([
-        fetch(`${API_BASE}/api/growth/active-feed-batches`),
-        supabase
-          .from('inventory_items')
-          .select('item_id, item_name, unit_of_measure, current_stock_level, category')
-          .eq('is_archived', false)
-          .order('item_name', { ascending: true })
-      ]);
+      const dateQuery = targetDate ? `?date=${encodeURIComponent(targetDate)}` : '';
+      const batchesPromise = fetch(`${API_BASE}/api/growth/active-feed-batches${dateQuery}`);
+      const invPromise = includeInventory
+        ? supabase
+            .from('inventory_items')
+            .select('item_id, item_name, unit_of_measure, current_stock_level, category')
+            .eq('is_archived', false)
+            .order('item_name', { ascending: true })
+        : Promise.resolve({ data: null });
+
+      const [batchesRes, invRes] = await Promise.all([batchesPromise, invPromise]);
 
       if (batchesRes.ok) {
         const batchJson = await batchesRes.json();
         const list = Array.isArray(batchJson) ? batchJson : (batchJson?.batches || []);
         const breeder = batchJson?.breeder_summary || null;
-        const fresh = { batches: list, breeder_summary: breeder };
+        const fresh = {
+          batches: list,
+          breeder_summary: breeder,
+          missed_days: Array.isArray(batchJson?.missed_days) ? batchJson.missed_days : [],
+          selected_date: batchJson?.selected_date || targetDate || '',
+          today_date: batchJson?.today_date || '',
+          is_past_date: Boolean(batchJson?.is_past_date),
+        };
         setData(fresh);
         try {
-          sessionStorage.setItem('swinesync_daily_feeding_cache', JSON.stringify(fresh));
+          if (!fresh.is_past_date) {
+            sessionStorage.setItem('swinesync_daily_feeding_cache', JSON.stringify(fresh));
+          }
         } catch {
           // ignore quota error
         }
       }
 
       if (invRes.data) {
+        hasLoadedInventoryRef.current = true;
         const feeds = invRes.data.filter(i => {
           const cat = (i.category || '').toLowerCase();
           const name = (i.item_name || '').toLowerCase();
@@ -124,21 +185,58 @@ export default function DailyFeedingPanel({ variant = 'dashboard', onUpdated, ti
       console.warn('[DailyFeedingPanel] Error loading feed data:', err);
     } finally {
       setLoading(false);
+      // Hold the dimmed state briefly so the cross-fade stays visible on fast responses
+      setTimeout(() => {
+        if (latestRequestedDateRef.current === (targetDate || '')) {
+          setDateSwitching(false);
+        }
+      }, 180);
     }
   };
 
+  const handleSelectDate = (nextDate) => {
+    if (nextDate === selectedDate) return;
+    latestRequestedDateRef.current = nextDate || '';
+    setDateSwitching(true);
+    setEditingBatchId(null);
+    setEditingBreeder(false);
+    setCustomAmounts({});
+    setCustomBreederKg(null);
+    setSelectedDate(nextDate);
+  };
+
   useEffect(() => {
-    fetchFeedingData();
+    fetchFeedingData(selectedDate, { includeInventory: !hasLoadedInventoryRef.current });
 
     const handleFeedUpdateEvent = () => {
-      fetchFeedingData();
+      fetchFeedingData(selectedDate, { includeInventory: true });
+    };
+
+    const handleInventoryUpdateEvent = () => {
+      fetchFeedingData(selectedDate, { includeInventory: true });
+    };
+
+    const handleSelectDateEvent = (e) => {
+      const nextDate = e?.detail?.date || '';
+      try {
+        sessionStorage.removeItem('swinesync_target_feed_date');
+      } catch {
+        // ignore storage errors
+      }
+      setHasManuallyToggled(true);
+      setIsCollapsed(false);
+      handleSelectDate(nextDate);
     };
 
     window.addEventListener('swinesync_feeding_updated', handleFeedUpdateEvent);
+    window.addEventListener('swinesync_inventory_updated', handleInventoryUpdateEvent);
+    window.addEventListener('swinesync_select_feed_date', handleSelectDateEvent);
     return () => {
       window.removeEventListener('swinesync_feeding_updated', handleFeedUpdateEvent);
+      window.removeEventListener('swinesync_inventory_updated', handleInventoryUpdateEvent);
+      window.removeEventListener('swinesync_select_feed_date', handleSelectDateEvent);
     };
-  }, []);
+  }, [selectedDate]);
 
   const handleSelectBreederFeed = (newFeedId) => {
     setSelectedBreederFeedId(newFeedId);
@@ -236,6 +334,10 @@ export default function DailyFeedingPanel({ variant = 'dashboard', onUpdated, ti
 
   const batches = data.batches || [];
   const breeder = data.breeder_summary;
+  const missedDays = useMemo(() => data.missed_days || [], [data.missed_days]);
+  const activeDateStr = data.selected_date || selectedDate || data.today_date || '';
+  const todayDateStr = data.today_date || '';
+  const isPastDate = Boolean(data.is_past_date);
   const breederHeadCount = breeder?.total_breeders || 0;
   const numericBreederRate = parseFloat(breederRatePerHead) || 2.0;
   const calculatedBreederKg = Number((breederHeadCount * numericBreederRate).toFixed(1));
@@ -347,13 +449,28 @@ export default function DailyFeedingPanel({ variant = 'dashboard', onUpdated, ti
   const breederFeedName = breederFeedItem?.item_name || 'Standard Breeder Feed';
 
   // Smart Adaptive Default Behavior:
-  // Auto-collapse when all animals are fed today; stay expanded when work remains (unless manually toggled)
+  // Auto-collapse only when today is 100% fed and there are no missed past feedings to resolve
   useEffect(() => {
     if (!loading && !hasManuallyToggled && totalGroupsCount > 0) {
-      const isAllFed = totalRemainingKg === 0;
+      const hasMissedWork = missedDays.length > 0 || isPastDate;
+      const isAllFed = !hasMissedWork && totalRemainingKg === 0;
       setIsCollapsed(isAllFed);
     }
-  }, [loading, totalRemainingKg, totalGroupsCount, hasManuallyToggled]);
+  }, [loading, totalRemainingKg, totalGroupsCount, hasManuallyToggled, missedDays.length, isPastDate]);
+
+  const datePills = useMemo(() => {
+    const list = [...missedDays];
+    if (isPastDate && activeDateStr && !list.some(d => d.date === activeDateStr)) {
+      list.unshift({
+        date: activeDateStr,
+        unfed_groups: 0,
+        total_groups: totalGroupsCount,
+        resolved_groups: fedGroupsCount,
+        remaining_kg: 0,
+      });
+    }
+    return list;
+  }, [missedDays, isPastDate, activeDateStr, totalGroupsCount, fedGroupsCount]);
 
   // --- Actions ---
 
@@ -422,6 +539,7 @@ export default function DailyFeedingPanel({ variant = 'dashboard', onUpdated, ti
           amount_given: kg,
           item_id: effectiveItemId,
           performed_by: 'Staff',
+          ...(isPastDate && activeDateStr ? { feed_date: activeDateStr } : {}),
         }),
       });
 
@@ -436,7 +554,7 @@ export default function DailyFeedingPanel({ variant = 'dashboard', onUpdated, ti
         setHoldingBatchId(batch.batch_id);
         setFeedPhase('confirm');
 
-        await fetchFeedingData();
+        await fetchFeedingData(selectedDate, { includeInventory: true });
         setEditingBatchId(null);
         window.dispatchEvent(new CustomEvent('swinesync_feeding_updated'));
         if (onUpdated) onUpdated();
@@ -498,6 +616,7 @@ export default function DailyFeedingPanel({ variant = 'dashboard', onUpdated, ti
           amount_kg: kg,
           head_count: breederHeadCount,
           performed_by: 'Staff',
+          ...(isPastDate && activeDateStr ? { feed_date: activeDateStr } : {}),
         }),
       });
 
@@ -506,7 +625,7 @@ export default function DailyFeedingPanel({ variant = 'dashboard', onUpdated, ti
 
       if (!silent) {
         toast.success(`Fed ${kg} kg to Breeder Herd (${breederHeadCount} heads). Stock deducted.`);
-        await fetchFeedingData();
+        await fetchFeedingData(selectedDate, { includeInventory: true });
         setEditingBreeder(false);
         window.dispatchEvent(new CustomEvent('swinesync_feeding_updated'));
         if (onUpdated) onUpdated();
@@ -552,6 +671,7 @@ export default function DailyFeedingPanel({ variant = 'dashboard', onUpdated, ti
               amount_given: kg,
               item_id: effectiveItemId,
               performed_by: 'Staff',
+              ...(isPastDate && activeDateStr ? { feed_date: activeDateStr } : {}),
             }),
           });
 
@@ -595,6 +715,7 @@ export default function DailyFeedingPanel({ variant = 'dashboard', onUpdated, ti
             amount_kg: bKg,
             head_count: breederHeadCount,
             performed_by: 'Staff',
+            ...(isPastDate && activeDateStr ? { feed_date: activeDateStr } : {}),
           }),
         });
 
@@ -619,7 +740,7 @@ export default function DailyFeedingPanel({ variant = 'dashboard', onUpdated, ti
         setSubmittingBreeder(false);
       }
 
-      await fetchFeedingData();
+      await fetchFeedingData(selectedDate, { includeInventory: true });
       window.dispatchEvent(new CustomEvent('swinesync_feeding_updated'));
       if (onUpdated) onUpdated();
 
@@ -632,11 +753,16 @@ export default function DailyFeedingPanel({ variant = 'dashboard', onUpdated, ti
           toast.error(skippedErrors[0]);
         }
       } else {
-        toast.success(`All remaining pens fed (${actualDeductedKg.toFixed(1)} kg deducted).`);
-        // Graceful collapse pause: let user see all pens fully green for 1.2s before auto-collapsing
-        setTimeout(() => {
-          setIsCollapsed(true);
-        }, 1200);
+        const successLabel = isPastDate
+          ? `Missed feeding logged for ${formatMissedDatePill(activeDateStr, todayDateStr)} (${actualDeductedKg.toFixed(1)} kg deducted).`
+          : `All remaining pens fed (${actualDeductedKg.toFixed(1)} kg deducted).`;
+        toast.success(successLabel);
+        // Only auto-collapse when finishing today's feeding with no missed dates waiting
+        if (!isPastDate && missedDays.length === 0) {
+          setTimeout(() => {
+            setIsCollapsed(true);
+          }, 1200);
+        }
       }
     } catch (err) {
       toast.error(err.message || 'Error executing bulk feed.');
@@ -647,13 +773,108 @@ export default function DailyFeedingPanel({ variant = 'dashboard', onUpdated, ti
     }
   };
 
+  const handleSkipBatch = async (batch) => {
+    if (!isPastDate || !activeDateStr) return;
+    setSkippingId(batch.batch_id);
+    try {
+      const res = await fetch(`${API_BASE}/api/growth/skip-feed`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          batch_id: batch.batch_id,
+          guideline_id: batch.current_feed?.guideline_id || null,
+          feed_date: activeDateStr,
+        }),
+      });
+      const result = await res.json();
+      if (!res.ok) throw new Error(result.error || 'Failed to dismiss missed feeding.');
+
+      toast.info(`Dismissed missed feeding for ${batch.batch_tag} (${formatMissedDatePill(activeDateStr, todayDateStr)}).`);
+      await fetchFeedingData(activeDateStr);
+      window.dispatchEvent(new CustomEvent('swinesync_feeding_updated'));
+      if (onUpdated) onUpdated();
+    } catch (err) {
+      toast.error(err.message || 'Error dismissing missed feeding.');
+    } finally {
+      setSkippingId(null);
+    }
+  };
+
+  const handleSkipBreeder = async () => {
+    if (!isPastDate || !activeDateStr) return;
+    setSkippingId('breeder');
+    try {
+      const res = await fetch(`${API_BASE}/api/growth/skip-feed`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          is_breeder: true,
+          feed_date: activeDateStr,
+        }),
+      });
+      const result = await res.json();
+      if (!res.ok) throw new Error(result.error || 'Failed to dismiss missed breeder feeding.');
+
+      toast.info(`Dismissed missed breeder feeding (${formatMissedDatePill(activeDateStr, todayDateStr)}).`);
+      await fetchFeedingData(activeDateStr);
+      window.dispatchEvent(new CustomEvent('swinesync_feeding_updated'));
+      if (onUpdated) onUpdated();
+    } catch (err) {
+      toast.error(err.message || 'Error dismissing missed breeder feeding.');
+    } finally {
+      setSkippingId(null);
+    }
+  };
+
+  const handleSkipRemaining = async () => {
+    if (!isPastDate || !activeDateStr) return;
+    const unfedQueue = sortedBatches.filter(b => b.current_feed && !b.current_feed.fed_today);
+    if (unfedQueue.length === 0 && breederFed) return;
+
+    setSkippingId('all');
+    try {
+      for (const b of unfedQueue) {
+        await fetch(`${API_BASE}/api/growth/skip-feed`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            batch_id: b.batch_id,
+            guideline_id: b.current_feed?.guideline_id || null,
+            feed_date: activeDateStr,
+          }),
+        });
+      }
+      if (!breederFed) {
+        await fetch(`${API_BASE}/api/growth/skip-feed`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            is_breeder: true,
+            feed_date: activeDateStr,
+          }),
+        });
+      }
+      toast.info(`Dismissed remaining missed feedings for ${formatMissedDatePill(activeDateStr, todayDateStr)}.`);
+      await fetchFeedingData(activeDateStr);
+      window.dispatchEvent(new CustomEvent('swinesync_feeding_updated'));
+      if (onUpdated) onUpdated();
+    } catch (err) {
+      toast.error(err.message || 'Error dismissing missed feedings.');
+    } finally {
+      setSkippingId(null);
+    }
+  };
+
   const handleUndoFeedBatch = async (batchId) => {
     setUndoingId(batchId);
     try {
       const res = await fetch(`${API_BASE}/api/growth/undo-feed`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ batch_id: batchId })
+        body: JSON.stringify({
+          batch_id: batchId,
+          ...(isPastDate && activeDateStr ? { feed_date: activeDateStr } : {}),
+        })
       });
       const result = await res.json();
       if (!res.ok) throw new Error(result.error || 'Failed to undo feeding');
@@ -664,7 +885,7 @@ export default function DailyFeedingPanel({ variant = 'dashboard', onUpdated, ti
         delete next[batchId];
         return next;
       });
-      await fetchFeedingData();
+      await fetchFeedingData(selectedDate, { includeInventory: true });
       setIsCollapsed(false);
       window.dispatchEvent(new CustomEvent('swinesync_feeding_updated'));
       if (onUpdated) onUpdated();
@@ -681,14 +902,17 @@ export default function DailyFeedingPanel({ variant = 'dashboard', onUpdated, ti
       const res = await fetch(`${API_BASE}/api/growth/undo-feed`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ is_breeder: true })
+        body: JSON.stringify({
+          is_breeder: true,
+          ...(isPastDate && activeDateStr ? { feed_date: activeDateStr } : {}),
+        })
       });
       const result = await res.json();
       if (!res.ok) throw new Error(result.error || 'Failed to undo breeder feeding');
 
       toast.success('Breeder feeding undone. Inventory stock restored.');
       setCustomBreederKg(null);
-      await fetchFeedingData();
+      await fetchFeedingData(selectedDate, { includeInventory: true });
       setIsCollapsed(false);
       window.dispatchEvent(new CustomEvent('swinesync_feeding_updated'));
       if (onUpdated) onUpdated();
@@ -728,9 +952,13 @@ export default function DailyFeedingPanel({ variant = 'dashboard', onUpdated, ti
       <div className="px-5 py-3.5 flex items-center justify-between gap-3 flex-wrap sm:flex-nowrap">
         {/* Left: Icon, Title + Chevron toggle, Divider, Progress Bar + Fed Count */}
         <div className="flex items-center gap-3.5 flex-wrap min-w-0">
-          {/* Leaf Icon Box matching SwineSync emerald palette */}
-          <div className="w-9 h-9 rounded-xl bg-emerald-50 border border-emerald-100 flex items-center justify-center text-emerald-600 shrink-0 shadow-2xs">
-            <Leaf className="w-4 h-4 stroke-[2.2]" />
+          {/* Leaf Icon Box */}
+          <div className={`w-9 h-9 rounded-xl border flex items-center justify-center shrink-0 shadow-2xs transition-colors motion-reduce:transition-none ${
+            isPastDate
+              ? 'bg-rose-50 border-rose-200 text-rose-700'
+              : 'bg-emerald-50 border-emerald-100 text-emerald-700'
+          }`}>
+            <Leaf className="w-4 h-4 stroke-[2.2]" aria-hidden="true" />
           </div>
 
           {/* Title + Collapsible Toggle (Single Clickable Unit) */}
@@ -740,16 +968,16 @@ export default function DailyFeedingPanel({ variant = 'dashboard', onUpdated, ti
               setHasManuallyToggled(true);
               setIsCollapsed(!isCollapsed);
             }}
-            className="flex items-center gap-1.5 text-left cursor-pointer group focus:outline-none"
+            className="min-h-[44px] flex items-center gap-1.5 text-left cursor-pointer group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-700 rounded-lg px-1"
           >
-            <h3 className="text-base sm:text-[17px] font-bold text-slate-900 tracking-tight shrink-0 font-display group-hover:text-emerald-700 transition-colors">
-              {title}
+            <h3 className="text-base sm:text-[17px] font-bold text-slate-900 tracking-tight shrink-0 font-display group-hover:text-emerald-700 transition-colors motion-reduce:transition-none">
+              {isPastDate ? `Missed Feeding (${formatMissedDatePill(activeDateStr, todayDateStr)})` : title}
             </h3>
-            <span className="p-0.5 text-slate-400 group-hover:text-emerald-600 transition-colors">
+            <span className="p-0.5 text-slate-500 group-hover:text-emerald-700 transition-colors motion-reduce:transition-none">
               {isCollapsed ? (
-                <ChevronDown className="w-4 h-4 transition-transform" />
+                <ChevronDown className="w-4 h-4" aria-hidden="true" />
               ) : (
-                <ChevronUp className="w-4 h-4 transition-transform" />
+                <ChevronUp className="w-4 h-4" aria-hidden="true" />
               )}
             </span>
           </button>
@@ -761,43 +989,43 @@ export default function DailyFeedingPanel({ variant = 'dashboard', onUpdated, ti
           <div className="flex items-center gap-2.5">
             <div className="w-20 sm:w-24 h-2 bg-slate-100 rounded-full overflow-hidden shrink-0">
               <div
-                className="h-full bg-emerald-600 rounded-full transition-all duration-300"
+                className="h-full bg-emerald-700 rounded-full transition-all duration-300 motion-reduce:transition-none"
                 style={{ width: `${progressPercent}%` }}
               />
             </div>
             <span className="text-xs sm:text-sm font-semibold text-slate-700 shrink-0">
-              {fedGroupsCount} of {totalGroupsCount} fed
+              {fedGroupsCount} of {totalGroupsCount} {isPastDate ? 'resolved' : 'fed'}
             </span>
           </div>
         </div>
 
-        {/* Right CTA Button: Feed Remaining (using SwineSync emerald-600 palette) */}
+        {/* Right CTA Button */}
         <div className="flex items-center gap-2 shrink-0 ml-auto">
           {totalRemainingKg > 0 ? (
             <button
               type="button"
-              disabled={bulkFeeding}
+              disabled={bulkFeeding || skippingId === 'all'}
               onClick={handleFeedRemaining}
-              className="inline-flex items-center gap-1.5 px-4 py-2 bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 disabled:opacity-50 text-white font-semibold text-xs rounded-xl shadow-xs transition-colors cursor-pointer whitespace-nowrap"
+              className="min-h-[44px] inline-flex items-center gap-1.5 px-4 py-2 bg-emerald-700 hover:bg-emerald-800 active:bg-emerald-900 disabled:opacity-50 disabled:cursor-not-allowed text-white font-semibold text-xs rounded-xl shadow-xs transition-colors motion-reduce:transition-none cursor-pointer whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-emerald-700"
             >
               {bulkFeeding ? (
                 <>
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  <span>Feeding...</span>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+                  <span>{isPastDate ? 'Logging...' : 'Feeding...'}</span>
                 </>
               ) : (
                 <>
-                  <Check className="w-3.5 h-3.5 stroke-[3]" />
+                  <Check className="w-3.5 h-3.5 stroke-[3]" aria-hidden="true" />
                   <span>
-                    Feed Remaining ({formatKg(totalRemainingKg)})
+                    {isPastDate ? `Log Remaining (${formatKg(totalRemainingKg)})` : `Feed Remaining (${formatKg(totalRemainingKg)})`}
                   </span>
                 </>
               )}
             </button>
           ) : (
             <div className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-emerald-50 text-emerald-800 border border-emerald-200/80 rounded-xl text-xs font-semibold">
-              <Check className="w-3.5 h-3.5 stroke-[2.5]" />
-              <span>All Fed Today</span>
+              <Check className="w-3.5 h-3.5 stroke-[2.5]" aria-hidden="true" />
+              <span>{isPastDate ? 'All Resolved' : 'All Fed Today'}</span>
             </div>
           )}
         </div>
@@ -805,26 +1033,91 @@ export default function DailyFeedingPanel({ variant = 'dashboard', onUpdated, ti
 
       {/* Collapsible Content */}
       <div
-        className={`grid transition-[grid-template-rows,opacity] duration-300 ease-in-out ${
+        className={`grid transition-[grid-template-rows,opacity] duration-300 ease-in-out motion-reduce:transition-none ${
           isCollapsed ? 'grid-rows-[0fr] opacity-0 pointer-events-none' : 'grid-rows-[1fr] opacity-100'
         }`}
       >
         <div className="overflow-hidden">
           <div className="px-5 pb-5">
+            {/* Missed-Date Switcher Bar (Today + Past 7 Days With Unfed Groups) */}
+            {(datePills.length > 0 || isPastDate) && (
+              <div className="mb-3 pt-1 flex items-center gap-2 overflow-x-auto pb-1" role="region" aria-label="Feeding date selector">
+                <button
+                  type="button"
+                  onClick={() => handleSelectDate('')}
+                  className={`min-h-[44px] px-3.5 py-2 rounded-xl text-xs font-bold border transition-colors motion-reduce:transition-none cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-700 ${
+                    !isPastDate
+                      ? 'bg-emerald-700 text-white border-emerald-700 shadow-2xs'
+                      : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50 active:bg-slate-100'
+                  }`}
+                >
+                  Today
+                </button>
+                {datePills.map((d) => {
+                  const isActiveDay = isPastDate && activeDateStr === d.date;
+                  const isDayResolved = d.unfed_groups === 0;
+                  const pillLabel = formatMissedDatePill(d.date, todayDateStr);
+                  return (
+                    <button
+                      key={d.date}
+                      type="button"
+                      onClick={() => handleSelectDate(d.date)}
+                      className={`min-h-[44px] px-3.5 py-2 rounded-xl text-xs font-bold border transition-colors motion-reduce:transition-none cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-700 ${
+                        isActiveDay
+                          ? (isDayResolved
+                              ? 'bg-emerald-700 text-white border-emerald-700 shadow-2xs'
+                              : 'bg-rose-700 text-white border-rose-700 shadow-2xs')
+                          : 'bg-rose-50 text-rose-800 border-rose-300 hover:bg-rose-100/80 active:bg-rose-100'
+                      }`}
+                    >
+                      {isDayResolved ? `${pillLabel} (Resolved)` : `${pillLabel} (${d.unfed_groups} unfed)`}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Content cross-fades while a different date loads, then eases in once data arrives */}
+            <div
+              className={`transition-[opacity,transform] duration-200 ease-out motion-reduce:transition-none ${
+                dateSwitching ? 'opacity-40 translate-y-1 pointer-events-none' : 'opacity-100 translate-y-0'
+              }`}
+              aria-busy={dateSwitching}
+            >
+            <div key={activeDateStr || 'today'} className="animate-fade-in-up motion-reduce:animate-none">
+            {/* Past-Date Context Banner */}
+            {isPastDate && (
+              <div className="mb-3 rounded-xl border border-rose-200 bg-rose-50/70 px-3.5 py-2.5 flex items-center justify-between gap-3 flex-wrap">
+                <p className="text-xs font-medium text-slate-800 leading-relaxed">
+                  Viewing missed feeding for <strong className="font-bold text-slate-900">{formatFullDateLabel(activeDateStr)}</strong>. Logging deducts current stock and records on {formatMissedDatePill(activeDateStr, todayDateStr)}.
+                </p>
+                {totalGroupsCount > fedGroupsCount && (
+                  <button
+                    type="button"
+                    disabled={skippingId === 'all' || bulkFeeding}
+                    onClick={handleSkipRemaining}
+                    className="min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 active:bg-slate-100 disabled:opacity-50 disabled:cursor-not-allowed text-slate-700 text-xs font-semibold transition-colors motion-reduce:transition-none cursor-pointer whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-700"
+                  >
+                    {skippingId === 'all' ? 'Dismissing...' : 'Skip Remaining'}
+                  </button>
+                )}
+              </div>
+            )}
+
             {/* Scrollable & Bounded Table Container with Sticky Headers for 10+ Batches */}
             <div className="rounded-xl border border-slate-200/80 bg-white overflow-hidden shadow-2xs">
               <div className="max-h-[340px] overflow-y-auto overflow-x-auto relative scrollbar-thin">
-                <table className="w-full border-collapse min-w-[760px]">
+                <table className={`w-full border-collapse ${isPastDate ? 'min-w-[840px]' : 'min-w-[760px]'}`}>
                   {/* Column Headers (Sticky) */}
                   <thead className="sticky top-0 z-10 bg-slate-50 border-b border-slate-200 shadow-2xs">
-                    <tr className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-                      <th className="text-left py-2.5 px-3 font-semibold w-[22%]">BATCH</th>
+                    <tr className="text-[11px] font-semibold uppercase tracking-wider text-slate-600">
+                      <th className={`text-left py-2.5 px-3 font-semibold ${isPastDate ? 'w-[19%]' : 'w-[22%]'}`}>BATCH</th>
                       <th className="text-left py-2.5 px-3 font-semibold w-[10%]">PEN</th>
                       <th className="text-center py-2.5 px-3 font-semibold w-[8%]">PIGS</th>
-                      <th className="text-left py-2.5 px-3 font-semibold w-[24%]">FEED</th>
-                      <th className="text-right py-2.5 px-3 font-semibold w-[12%]">RATE</th>
-                      <th className="text-right py-2.5 px-3 font-semibold w-[12%]">AMOUNT</th>
-                      <th className="text-right py-2.5 px-3 font-semibold w-[12%]"></th>
+                      <th className={`text-left py-2.5 px-3 font-semibold ${isPastDate ? 'w-[21%]' : 'w-[24%]'}`}>FEED</th>
+                      <th className={`text-right py-2.5 px-3 font-semibold ${isPastDate ? 'w-[11%]' : 'w-[12%]'}`}>RATE</th>
+                      <th className={`text-right py-2.5 px-3 font-semibold ${isPastDate ? 'w-[11%]' : 'w-[12%]'}`}>AMOUNT</th>
+                      <th className={`text-right py-2.5 px-3 font-semibold ${isPastDate ? 'w-[20%]' : 'w-[12%]'}`}></th>
                     </tr>
                   </thead>
 
@@ -847,6 +1140,8 @@ export default function DailyFeedingPanel({ variant = 'dashboard', onUpdated, ti
                         const isEditing = editingBatchId === b.batch_id;
                         const isSubmitting = submittingBatchId === b.batch_id;
                         const isUndoing = undoingId === b.batch_id;
+                        const isSkipping = skippingId === b.batch_id;
+                        const isSkippedBatch = Boolean(feed?.is_skipped);
 
                         // Check if this is the first fed batch in the list to render the "Completed Today" separator
                         const isFirstFed = isFed && !isHolding && (
@@ -882,9 +1177,9 @@ export default function DailyFeedingPanel({ variant = 'dashboard', onUpdated, ti
                             {isFirstFed && (
                               <tr className="bg-slate-50/90 border-y border-slate-200/70">
                                 <td colSpan={7} className="py-2 px-3">
-                                  <div className="flex items-center gap-1.5 text-[10px] font-bold text-slate-500 uppercase tracking-wider">
-                                    <Check className="w-3.5 h-3.5 text-emerald-600 stroke-[3]" />
-                                    <span>Completed Today ({fedBatchesCount})</span>
+                                  <div className="flex items-center gap-1.5 text-[10px] font-bold text-slate-600 uppercase tracking-wider">
+                                    <Check className="w-3.5 h-3.5 text-emerald-700 stroke-[3]" aria-hidden="true" />
+                                    <span>{isPastDate ? `Resolved (${fedBatchesCount})` : `Completed Today (${fedBatchesCount})`}</span>
                                   </div>
                                 </td>
                               </tr>
@@ -927,7 +1222,7 @@ export default function DailyFeedingPanel({ variant = 'dashboard', onUpdated, ti
                                     {b.pen_code}
                                   </span>
                                 ) : (
-                                  <span className="text-slate-300 text-xs">—</span>
+                                  <span className="text-slate-600 text-xs">No pen</span>
                                 )}
                               </td>
 
@@ -1046,45 +1341,80 @@ export default function DailyFeedingPanel({ variant = 'dashboard', onUpdated, ti
                               <td className="py-3 px-3 text-right">
                                 {isHolding ? (
                                   <div className="inline-flex items-center justify-end gap-1.5 text-emerald-700 font-bold text-xs py-1.5 px-3 bg-emerald-100/80 border border-emerald-300/80 rounded-xl shadow-2xs">
-                                    <Check className="w-3.5 h-3.5 stroke-[3]" />
+                                    <Check className="w-3.5 h-3.5 stroke-[3]" aria-hidden="true" />
                                     <span>Fed!</span>
                                   </div>
                                 ) : isFed ? (
                                   <div className="inline-flex items-center justify-end gap-3">
-                                    <span className="text-xs text-slate-600 font-medium whitespace-nowrap">
-                                      {fedTime ? `Fed ${fedTime}` : 'Fed Today'}
-                                    </span>
+                                    {isSkippedBatch ? (
+                                      <span className="inline-flex items-center text-xs font-semibold text-slate-700 bg-slate-100 border border-slate-200 px-2.5 py-1 rounded-lg whitespace-nowrap">
+                                        Skipped
+                                      </span>
+                                    ) : (
+                                      <span className="text-xs text-slate-600 font-medium whitespace-nowrap">
+                                        {isPastDate ? 'Logged' : (fedTime ? `Fed ${fedTime}` : 'Fed Today')}
+                                      </span>
+                                    )}
                                     {isAdmin && (
                                       <button
                                         type="button"
                                         disabled={isUndoing}
                                         onClick={() => handleUndoFeedBatch(b.batch_id)}
-                                        className="inline-flex items-center gap-1 text-xs text-slate-400 hover:text-slate-700 cursor-pointer transition-colors disabled:opacity-50"
+                                        className="min-h-[44px] px-1 inline-flex items-center gap-1 text-xs text-slate-600 hover:text-slate-900 cursor-pointer transition-colors motion-reduce:transition-none disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-700 rounded-lg"
                                       >
                                         {isUndoing ? (
-                                          <Loader2 className="w-3 h-3 animate-spin" />
+                                          <Loader2 className="w-3 h-3 animate-spin motion-reduce:animate-none" aria-hidden="true" />
                                         ) : (
-                                          <Undo2 className="w-3.5 h-3.5" />
+                                          <Undo2 className="w-3.5 h-3.5" aria-hidden="true" />
                                         )}
                                         <span>Undo</span>
                                       </button>
                                     )}
+                                  </div>
+                                ) : isPastDate ? (
+                                  <div className="inline-flex items-center justify-end gap-2">
+                                    <button
+                                      type="button"
+                                      disabled={isSubmitting || isSkipping}
+                                      onClick={() => handleFeedBatch(b, displayKg, effectiveItemId)}
+                                      className="min-h-[44px] inline-flex items-center justify-center gap-1.5 bg-emerald-700 hover:bg-emerald-800 active:bg-emerald-900 disabled:opacity-50 disabled:cursor-not-allowed text-white font-semibold text-xs px-3 rounded-xl shadow-xs transition-colors motion-reduce:transition-none cursor-pointer whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-700"
+                                    >
+                                      {isSubmitting ? (
+                                        <>
+                                          <Loader2 className="w-3 h-3 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+                                          <span>Logging...</span>
+                                        </>
+                                      ) : (
+                                        <>
+                                          <Check className="w-3.5 h-3.5 stroke-[2.5]" aria-hidden="true" />
+                                          <span>Log Feed</span>
+                                        </>
+                                      )}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={isSubmitting || isSkipping}
+                                      onClick={() => handleSkipBatch(b)}
+                                      className="min-h-[44px] inline-flex items-center justify-center px-3 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 active:bg-slate-100 disabled:opacity-50 disabled:cursor-not-allowed text-slate-700 font-semibold text-xs transition-colors motion-reduce:transition-none cursor-pointer whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-700"
+                                    >
+                                      {isSkipping ? '...' : 'Skip'}
+                                    </button>
                                   </div>
                                 ) : (
                                   <button
                                     type="button"
                                     disabled={isSubmitting}
                                     onClick={() => handleFeedBatch(b, displayKg, effectiveItemId)}
-                                    className="inline-flex items-center justify-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 disabled:opacity-50 text-white font-semibold text-xs px-3.5 py-1.5 rounded-xl shadow-xs transition-colors cursor-pointer whitespace-nowrap min-w-[84px]"
+                                    className="min-h-[44px] inline-flex items-center justify-center gap-1.5 bg-emerald-700 hover:bg-emerald-800 active:bg-emerald-900 disabled:opacity-50 disabled:cursor-not-allowed text-white font-semibold text-xs px-3.5 rounded-xl shadow-xs transition-colors motion-reduce:transition-none cursor-pointer whitespace-nowrap min-w-[84px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-700"
                                   >
                                     {isSubmitting ? (
                                       <>
-                                        <Loader2 className="w-3 h-3 animate-spin" />
+                                        <Loader2 className="w-3 h-3 animate-spin motion-reduce:animate-none" aria-hidden="true" />
                                         <span>Feeding...</span>
                                       </>
                                     ) : (
                                       <>
-                                        <Check className="w-3.5 h-3.5 stroke-[2.5]" />
+                                        <Check className="w-3.5 h-3.5 stroke-[2.5]" aria-hidden="true" />
                                         <span>Feed</span>
                                       </>
                                     )}
@@ -1116,16 +1446,16 @@ export default function DailyFeedingPanel({ variant = 'dashboard', onUpdated, ti
             {/* Breeder Herd Section */}
             {hasBreeder && (
               <div className="mt-2 overflow-x-auto">
-                <table className="w-full border-collapse min-w-[760px]">
+                <table className={`w-full border-collapse ${isPastDate ? 'min-w-[840px]' : 'min-w-[760px]'}`}>
                   <thead>
-                    <tr className="border-t border-slate-200 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                      <th className="text-left pt-3 pb-2 px-3 font-semibold w-[22%]">BREEDER HERD</th>
+                    <tr className="border-t border-slate-200 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                      <th className={`text-left pt-3 pb-2 px-3 font-semibold ${isPastDate ? 'w-[19%]' : 'w-[22%]'}`}>BREEDER HERD</th>
                       <th className="text-left pt-3 pb-2 px-3 font-semibold w-[10%]"></th>
                       <th className="text-center pt-3 pb-2 px-3 font-semibold w-[8%]">HEADS</th>
-                      <th className="text-left pt-3 pb-2 px-3 font-semibold w-[24%]">FEED</th>
-                      <th className="text-right pt-3 pb-2 px-3 font-semibold w-[12%]">RATE</th>
-                      <th className="text-right pt-3 pb-2 px-3 font-semibold w-[12%]">AMOUNT</th>
-                      <th className="text-right pt-3 pb-2 px-3 font-semibold w-[12%]"></th>
+                      <th className={`text-left pt-3 pb-2 px-3 font-semibold ${isPastDate ? 'w-[21%]' : 'w-[24%]'}`}>FEED</th>
+                      <th className={`text-right pt-3 pb-2 px-3 font-semibold ${isPastDate ? 'w-[11%]' : 'w-[12%]'}`}>RATE</th>
+                      <th className={`text-right pt-3 pb-2 px-3 font-semibold ${isPastDate ? 'w-[11%]' : 'w-[12%]'}`}>AMOUNT</th>
+                      <th className={`text-right pt-3 pb-2 px-3 font-semibold ${isPastDate ? 'w-[20%]' : 'w-[12%]'}`}></th>
                     </tr>
                   </thead>
                   <tbody>
@@ -1248,40 +1578,75 @@ export default function DailyFeedingPanel({ variant = 'dashboard', onUpdated, ti
                       <td className="py-3.5 px-3 text-right">
                         {breederFed ? (
                           <div className="inline-flex items-center justify-end gap-3">
-                            <span className="text-xs text-slate-600 font-medium whitespace-nowrap">
-                              {formatFedTime(breeder.breeder_fed_time) ? `Fed ${formatFedTime(breeder.breeder_fed_time)}` : 'Fed Today'}
-                            </span>
+                            {breeder?.breeder_is_skipped ? (
+                              <span className="inline-flex items-center text-xs font-semibold text-slate-700 bg-slate-100 border border-slate-200 px-2.5 py-1 rounded-lg whitespace-nowrap">
+                                Skipped
+                              </span>
+                            ) : (
+                              <span className="text-xs text-slate-600 font-medium whitespace-nowrap">
+                                {isPastDate ? 'Logged' : (formatFedTime(breeder.breeder_fed_time) ? `Fed ${formatFedTime(breeder.breeder_fed_time)}` : 'Fed Today')}
+                              </span>
+                            )}
                             {isAdmin && (
                               <button
                                 type="button"
                                 disabled={undoingBreeder}
                                 onClick={handleUndoFeedBreeder}
-                                className="inline-flex items-center gap-1 text-xs text-slate-400 hover:text-slate-700 cursor-pointer transition-colors disabled:opacity-50"
+                                className="min-h-[44px] px-1 inline-flex items-center gap-1 text-xs text-slate-600 hover:text-slate-900 cursor-pointer transition-colors motion-reduce:transition-none disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-700 rounded-lg"
                               >
                                 {undoingBreeder ? (
-                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                  <Loader2 className="w-3 h-3 animate-spin motion-reduce:animate-none" aria-hidden="true" />
                                 ) : (
-                                  <Undo2 className="w-3.5 h-3.5" />
+                                  <Undo2 className="w-3.5 h-3.5" aria-hidden="true" />
                                 )}
                                 <span>Undo</span>
                               </button>
                             )}
+                          </div>
+                        ) : isPastDate ? (
+                          <div className="inline-flex items-center justify-end gap-2">
+                            <button
+                              type="button"
+                              disabled={submittingBreeder || skippingId === 'breeder'}
+                              onClick={() => handleFeedBreeders(breederDisplayKg)}
+                              className="min-h-[44px] inline-flex items-center justify-center gap-1.5 bg-emerald-700 hover:bg-emerald-800 active:bg-emerald-900 disabled:opacity-50 disabled:cursor-not-allowed text-white font-semibold text-xs px-3 rounded-xl shadow-xs transition-colors motion-reduce:transition-none cursor-pointer whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-700"
+                            >
+                              {submittingBreeder ? (
+                                <>
+                                  <Loader2 className="w-3 h-3 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+                                  <span>Logging...</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Check className="w-3.5 h-3.5 stroke-[2.5]" aria-hidden="true" />
+                                  <span>Log Feed</span>
+                                </>
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={submittingBreeder || skippingId === 'breeder'}
+                              onClick={handleSkipBreeder}
+                              className="min-h-[44px] inline-flex items-center justify-center px-3 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 active:bg-slate-100 disabled:opacity-50 disabled:cursor-not-allowed text-slate-700 font-semibold text-xs transition-colors motion-reduce:transition-none cursor-pointer whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-700"
+                            >
+                              {skippingId === 'breeder' ? '...' : 'Skip'}
+                            </button>
                           </div>
                         ) : (
                           <button
                             type="button"
                             disabled={submittingBreeder}
                             onClick={() => handleFeedBreeders(breederDisplayKg)}
-                            className="inline-flex items-center justify-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 disabled:opacity-50 text-white font-semibold text-xs px-3.5 py-1.5 rounded-xl shadow-xs transition-colors cursor-pointer whitespace-nowrap min-w-[84px]"
+                            className="min-h-[44px] inline-flex items-center justify-center gap-1.5 bg-emerald-700 hover:bg-emerald-800 active:bg-emerald-900 disabled:opacity-50 disabled:cursor-not-allowed text-white font-semibold text-xs px-3.5 rounded-xl shadow-xs transition-colors motion-reduce:transition-none cursor-pointer whitespace-nowrap min-w-[84px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-700"
                           >
                             {submittingBreeder ? (
                               <>
-                                <Loader2 className="w-3 h-3 animate-spin" />
+                                <Loader2 className="w-3 h-3 animate-spin motion-reduce:animate-none" aria-hidden="true" />
                                 <span>Feeding...</span>
                               </>
                             ) : (
                               <>
-                                <Check className="w-3.5 h-3.5 stroke-[2.5]" />
+                                <Check className="w-3.5 h-3.5 stroke-[2.5]" aria-hidden="true" />
                                 <span>Feed</span>
                               </>
                             )}
@@ -1303,6 +1668,8 @@ export default function DailyFeedingPanel({ variant = 'dashboard', onUpdated, ti
                 </div>
               </div>
             )}
+            </div>
+            </div>
           </div>
         </div>
       </div>

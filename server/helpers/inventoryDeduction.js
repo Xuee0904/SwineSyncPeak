@@ -7,7 +7,8 @@ export async function deductInventoryStock({
   quantity,
   notes,
   performedBy = 'System',
-  userId = null
+  userId = null,
+  createdAt = null,
 }) {
   if (!itemId) return null;
   const numQty = parseFloat(quantity);
@@ -47,15 +48,17 @@ export async function deductInventoryStock({
 
     // 3. Log into inventory_transactions
     const formattedNotes = notes || `Stock deducted (${roundedQty} ${item.unit_of_measure}) • By: ${performedBy}`;
+    const txPayload = {
+      item_id: itemId,
+      transaction_type: 'USAGE',
+      quantity: roundedQty,
+      user_id: userId,
+      notes: formattedNotes,
+      ...(createdAt ? { created_at: createdAt } : {}),
+    };
     const { data: tx, error: txErr } = await db
       .from('inventory_transactions')
-      .insert({
-        item_id: itemId,
-        transaction_type: 'USAGE',
-        quantity: roundedQty,
-        user_id: userId,
-        notes: formattedNotes
-      })
+      .insert(txPayload)
       .select()
       .single();
 

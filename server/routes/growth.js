@@ -27,15 +27,75 @@ async function logGrowthActivity({ name, email, title, desc, bgColor = 'bg-emera
     .catch((err) => console.warn('[Growth API] Failed to log activity:', err?.message));
 }
 
-// Helper to compute deterministic start of "Today" in the farm's timezone (Asia/Manila, UTC+8)
-function getStartOfTodayIso() {
-  const manilaDateStr = new Intl.DateTimeFormat('en-CA', {
+// Helpers for farm timezone (Asia/Manila, UTC+8) date calculations
+function getManilaDateStr(d = new Date()) {
+  return new Intl.DateTimeFormat('en-CA', {
     timeZone: 'Asia/Manila',
     year: 'numeric',
     month: '2-digit',
     day: '2-digit',
-  }).format(new Date());
-  return new Date(`${manilaDateStr}T00:00:00+08:00`).toISOString();
+  }).format(d);
+}
+
+function getStartOfTodayIso() {
+  return new Date(`${getManilaDateStr()}T00:00:00+08:00`).toISOString();
+}
+
+function getManilaDayBounds(dateStr) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(dateStr || ''))) return null;
+  const start = new Date(`${dateStr}T00:00:00+08:00`);
+  if (isNaN(start.getTime())) return null;
+  // Guard against calendar overflow like 2026-02-31
+  if (getManilaDateStr(start) !== dateStr) return null;
+  return {
+    dateStr,
+    startIso: start.toISOString(),
+    endIso: new Date(`${dateStr}T23:59:59.999+08:00`).toISOString(),
+    noonIso: new Date(`${dateStr}T12:00:00+08:00`).toISOString(),
+  };
+}
+
+function getPastManilaDateStrs(todayStr, daysBack = 7) {
+  const noonMs = new Date(`${todayStr}T12:00:00+08:00`).getTime();
+  const list = [];
+  for (let i = 1; i <= daysBack; i++) {
+    list.push(getManilaDateStr(new Date(noonMs - i * 86400000)));
+  }
+  return list;
+}
+
+function getEntityStartDateStr(row) {
+  const lifeDate = String(row?.arrival_date || row?.date_of_birth || '').slice(0, 10);
+  const createdDate = row?.created_at ? getManilaDateStr(new Date(row.created_at)) : '';
+  if (lifeDate && createdDate) return lifeDate > createdDate ? lifeDate : createdDate;
+  return lifeDate || createdDate || '';
+}
+
+function extractNoteDateOrManila(text, timestampIso) {
+  const match = String(text || '').match(/\[DATE:(\d{4}-\d{2}-\d{2})\]/);
+  if (match) return match[1];
+  if (!timestampIso) return '';
+  const d = new Date(timestampIso);
+  return isNaN(d.getTime()) ? '' : getManilaDateStr(d);
+}
+
+function validateOptionalPastFeedDate(feedDate) {
+  const todayStr = getManilaDateStr();
+  const pastDates = getPastManilaDateStrs(todayStr, 7);
+  if (!feedDate || feedDate === todayStr) {
+    return { valid: true, todayStr, pastDates, isBackdated: false, targetDateStr: todayStr, bounds: getManilaDayBounds(todayStr) };
+  }
+  if (!pastDates.includes(feedDate)) {
+    return { valid: false, error: 'feed_date must be today or within the past 7 days (YYYY-MM-DD).' };
+  }
+  return {
+    valid: true,
+    todayStr,
+    pastDates,
+    isBackdated: true,
+    targetDateStr: feedDate,
+    bounds: getManilaDayBounds(feedDate),
+  };
 }
 
 // Helper to identify feeding transaction notes
@@ -865,30 +925,56 @@ router.get('/api/growth/programs/:id/batches', verifyAuth, async (req, res) => {
   }
 });
 
-// In-memory micro-cache for active feed batches to accelerate repeat queries
-let activeFeedBatchesCache = {
-  data: null,
+// In-memory 8-day feeding snapshot cache (recomputed from memory on date switches)
+let activeFeedWindowCache = {
+  todayStr: null,
   timestamp: 0,
+  evaluateDay: null,
+  missedDays: null,
 };
 
 export function invalidateActiveFeedBatchesCache() {
-  activeFeedBatchesCache = { data: null, timestamp: 0 };
+  activeFeedWindowCache = {
+    todayStr: null,
+    timestamp: 0,
+    evaluateDay: null,
+    missedDays: null,
+  };
 }
 
 // GET /api/growth/active-feed-batches
-// Returns all active piglet batches along with their current estimated daily feed requirement and breeder herd summary
+// Returns active piglet batches and breeder herd feeding status for today or a missed date within the past 7 days
 router.get('/api/growth/active-feed-batches', verifyAuth, async (req, res) => {
   try {
-    const now = Date.now();
-    // Return cached data if fresh (15s TTL)
-    if (activeFeedBatchesCache.data && now - activeFeedBatchesCache.timestamp < 15000) {
-      return res.json(activeFeedBatchesCache.data);
+    const todayStr = getManilaDateStr();
+    const pastDates = getPastManilaDateStrs(todayStr, 7);
+    const requestedDate = req.query.date ? String(req.query.date).trim() : todayStr;
+
+    if (requestedDate !== todayStr && !pastDates.includes(requestedDate)) {
+      return res.status(400).json({ error: 'Invalid date parameter. Expected today or within the past 7 days (YYYY-MM-DD).' });
     }
 
-    const today = new Date();
-    const startOfTodayIso = getStartOfTodayIso();
+    const now = Date.now();
+    if (
+      activeFeedWindowCache.todayStr === todayStr &&
+      typeof activeFeedWindowCache.evaluateDay === 'function' &&
+      now - activeFeedWindowCache.timestamp < 15000
+    ) {
+      const cachedDay = activeFeedWindowCache.evaluateDay(requestedDate, true);
+      return res.json({
+        batches: cachedDay.batches,
+        breeder_summary: cachedDay.breederSummary,
+        selected_date: requestedDate,
+        today_date: todayStr,
+        is_past_date: requestedDate !== todayStr,
+        missed_days: activeFeedWindowCache.missedDays,
+      });
+    }
 
-    // Parallelize all independent database queries simultaneously
+    const oldestDate = pastDates[pastDates.length - 1];
+    const windowStartIso = getManilaDayBounds(oldestDate).startIso;
+
+    // Parallelize all independent database queries across the 8-day window simultaneously
     const [
       batchesResult,
       logsResult,
@@ -896,6 +982,7 @@ router.get('/api/growth/active-feed-batches', verifyAuth, async (req, res) => {
       txsResult,
       pigsResult,
       completedTasksResult,
+      breederSkipsResult,
     ] = await Promise.allSettled([
       // 1. Batches & active feeding guidelines
       db
@@ -905,6 +992,8 @@ router.get('/api/growth/active-feed-batches', verifyAuth, async (req, res) => {
           batch_tag,
           current_count,
           date_of_birth,
+          arrival_date,
+          created_at,
           status,
           is_archived,
           assigned_program_id,
@@ -927,32 +1016,32 @@ router.get('/api/growth/active-feed-batches', verifyAuth, async (req, res) => {
         .eq('is_archived', false)
         .order('date_of_birth', { ascending: false }),
 
-      // 2. Today's feed activity logs
+      // 2. Feed activity logs within 8-day window
       db
         .from('batch_activity_logs')
-        .select('batch_id, amount_given, recorded_at')
+        .select('batch_id, amount_given, recorded_at, notes')
         .eq('activity_type', 'FEED')
-        .gte('recorded_at', startOfTodayIso)
+        .gte('recorded_at', windowStartIso)
         .order('recorded_at', { ascending: true }),
 
-      // 3. Today's completed feed growth tasks
+      // 3. Completed feed growth tasks within 8-day window
       db
         .from('growth_tasks')
         .select('batch_id, completed_at')
         .eq('activity_type', 'FEED')
         .eq('status', 'completed')
-        .gte('completed_at', startOfTodayIso),
+        .gte('completed_at', windowStartIso),
 
-      // 4. Single query for today's transactions (re-used for both batch feeds and breeder feeding)
+      // 4. Inventory transactions within 8-day window
       db
         .from('inventory_transactions')
         .select('notes, quantity, created_at')
-        .gte('created_at', startOfTodayIso),
+        .gte('created_at', windowStartIso),
 
-      // 5. Breeder pigs gender distribution
+      // 5. Breeder pigs gender & registration dates
       db
         .from('pigs')
-        .select('gender')
+        .select('gender, date_of_birth, arrival_date, created_at')
         .eq('is_archived', false),
 
       // 6. Completed milestone growth tasks (vaccines/supplements)
@@ -960,6 +1049,13 @@ router.get('/api/growth/active-feed-batches', verifyAuth, async (req, res) => {
         .from('growth_tasks')
         .select('batch_id, guideline_id, task_name')
         .eq('status', 'completed'),
+
+      // 7. Skipped breeder feeding logs within 8-day window
+      db
+        .from('activity_logs')
+        .select('event_desc, timestamp')
+        .eq('event_title', 'Breeder Feed Skipped')
+        .gte('timestamp', windowStartIso),
     ]);
 
     if (batchesResult.status === 'rejected' || batchesResult.value?.error) {
@@ -972,6 +1068,7 @@ router.get('/api/growth/active-feed-batches', verifyAuth, async (req, res) => {
     const txs = txsResult.status === 'fulfilled' && !txsResult.value?.error ? (txsResult.value?.data || []) : [];
     const breederPigs = pigsResult.status === 'fulfilled' && !pigsResult.value?.error ? (pigsResult.value?.data || []) : [];
     const completedTasks = completedTasksResult?.status === 'fulfilled' && !completedTasksResult.value?.error ? (completedTasksResult.value?.data || []) : [];
+    const breederSkips = breederSkipsResult?.status === 'fulfilled' && !breederSkipsResult.value?.error ? (breederSkipsResult.value?.data || []) : [];
     const completedMilestoneKeys = new Set(
       completedTasks.map(t => `${t.batch_id}::${t.guideline_id || ''}`)
     );
@@ -979,157 +1076,246 @@ router.get('/api/growth/active-feed-batches', verifyAuth, async (req, res) => {
     const activeBatches = (batches || []).filter(b => b.status !== 'Archived' && Number(b.current_count) > 0);
     const batchIdSet = new Set(activeBatches.map(b => b.batch_id));
 
-    // Collect today's feeding records for batches
-    const fedBatchLogsMap = new Map();
+    // Bucket feed status per dateStr -> Map(batch_id -> info)
+    const batchFedByDate = new Map();
+    const ensureBatchDateMap = (dStr) => {
+      if (!batchFedByDate.has(dStr)) batchFedByDate.set(dStr, new Map());
+      return batchFedByDate.get(dStr);
+    };
+
     bLogs.forEach(l => {
-      if (batchIdSet.has(l.batch_id)) {
-        fedBatchLogsMap.set(l.batch_id, {
+      if (!batchIdSet.has(l.batch_id)) return;
+      const dStr = extractNoteDateOrManila(l.notes, l.recorded_at);
+      if (!dStr) return;
+      const dayMap = ensureBatchDateMap(dStr);
+      const isSkippedRow = String(l.notes || '').startsWith('[SKIPPED]') && Number(l.amount_given || 0) === 0;
+      const existing = dayMap.get(l.batch_id);
+      if (isSkippedRow) {
+        if (!existing) {
+          dayMap.set(l.batch_id, { kg: 0, time: l.recorded_at, isSkipped: true });
+        }
+      } else {
+        dayMap.set(l.batch_id, {
           kg: Number(l.amount_given) || 0,
           time: l.recorded_at,
+          isSkipped: false,
         });
       }
     });
 
     gTasks.forEach(t => {
-      if (batchIdSet.has(t.batch_id) && !fedBatchLogsMap.has(t.batch_id)) {
-        fedBatchLogsMap.set(t.batch_id, { kg: null, time: t.completed_at || null });
+      if (!batchIdSet.has(t.batch_id) || !t.completed_at) return;
+      const dStr = getManilaDateStr(new Date(t.completed_at));
+      const dayMap = ensureBatchDateMap(dStr);
+      if (!dayMap.has(t.batch_id)) {
+        dayMap.set(t.batch_id, { kg: null, time: t.completed_at, isSkipped: false });
       }
     });
 
-    // Check inventory transactions for batch feed notes
+    const breederFedByDate = new Map();
     txs.forEach(tx => {
-      if (!tx.notes || !isFeedingTransactionNote(tx.notes)) return;
-      activeBatches.forEach(b => {
-        if (b.batch_tag && matchesBatchTag(tx.notes, b.batch_tag)) {
-          const matchKg = tx.notes.match(/\((\d+(?:\.\d+)?)\s*kg\s*fed\)/i);
-          const kgFed = matchKg ? parseFloat(matchKg[1]) : (Number(tx.quantity) || 0);
-          const existing = fedBatchLogsMap.get(b.batch_id);
-          if (!existing || existing.kg === null || existing.kg === 0) {
-            fedBatchLogsMap.set(b.batch_id, { kg: kgFed, time: tx.created_at });
-          }
-        }
-      });
-    });
+      if (!tx.notes) return;
+      const dStr = extractNoteDateOrManila(tx.notes, tx.created_at);
+      if (!dStr) return;
 
-    // Check breeder herd from the SAME inventory transactions result
-    let breederFedToday = false;
-    let breederFedTodayKg = 0;
-    let breederFedTime = null;
-    txs.forEach(tx => {
-      if (tx.notes && (tx.notes.includes('Used in Feeding - Sows & Boars') || tx.notes.includes('Breeder Herd Feeding'))) {
-        breederFedToday = true;
+      if (tx.notes.includes('Used in Feeding - Sows & Boars') || tx.notes.includes('Breeder Herd Feeding')) {
+        const cur = breederFedByDate.get(dStr) || { fed: false, kg: 0, time: null };
+        cur.fed = true;
         const matchKg = tx.notes.match(/\((\d+(?:\.\d+)?)\s*kg\s*fed\)/i);
-        if (matchKg) {
-          breederFedTodayKg += parseFloat(matchKg[1]);
-        }
-        if (!breederFedTime) breederFedTime = tx.created_at;
+        if (matchKg) cur.kg += parseFloat(matchKg[1]);
+        if (!cur.time) cur.time = tx.created_at;
+        breederFedByDate.set(dStr, cur);
+      }
+
+      if (isFeedingTransactionNote(tx.notes)) {
+        const dayMap = ensureBatchDateMap(dStr);
+        activeBatches.forEach(b => {
+          if (b.batch_tag && matchesBatchTag(tx.notes, b.batch_tag)) {
+            const matchKg = tx.notes.match(/\((\d+(?:\.\d+)?)\s*kg\s*fed\)/i);
+            const kgFed = matchKg ? parseFloat(matchKg[1]) : (Number(tx.quantity) || 0);
+            const existing = dayMap.get(b.batch_id);
+            if (!existing || existing.isSkipped || existing.kg === null || existing.kg === 0) {
+              dayMap.set(b.batch_id, { kg: kgFed, time: tx.created_at, isSkipped: false });
+            }
+          }
+        });
       }
     });
 
-    // Count breeder pigs
-    let sowsCount = 0;
-    let boarsCount = 0;
-    breederPigs.forEach(p => {
-      const g = String(p.gender || '').toUpperCase();
-      if (g.startsWith('F')) sowsCount++;
-      else if (g.startsWith('M')) boarsCount++;
+    const breederSkippedDates = new Set();
+    breederSkips.forEach(s => {
+      const dStr = extractNoteDateOrManila(s.event_desc, s.timestamp);
+      if (dStr) breederSkippedDates.add(dStr);
     });
-    const totalBreeders = sowsCount + boarsCount;
 
-    const batchList = activeBatches.map(b => {
-      const dob = b.date_of_birth ? new Date(b.date_of_birth) : null;
-      const ageInDays = dob ? Math.max(0, Math.floor((today - dob) / (1000 * 60 * 60 * 24))) : 0;
-      const count = Number(b.current_count) || 0;
-      const feedGuidelines = ((b.program?.guidelines) || [])
-        .filter(g => g.activity_type === 'FEED')
-        .sort((a, c) => a.days_after_birth - c.days_after_birth);
+    const evaluateDay = (dateStr, includeFullDetails = false) => {
+      const refTime = new Date(`${dateStr}T12:00:00+08:00`);
+      const dayMap = batchFedByDate.get(dateStr) || new Map();
 
-      let activeFeed = null;
-      if (feedGuidelines.length > 0) {
-        activeFeed = feedGuidelines[0];
-        for (const fg of feedGuidelines) {
-          if (ageInDays >= fg.days_after_birth) {
-            activeFeed = fg;
-          } else {
-            break;
+      let totalGroups = 0;
+      let resolvedGroups = 0;
+      let remainingKg = 0;
+
+      const dayBatches = [];
+      activeBatches.forEach(b => {
+        const startDateStr = getEntityStartDateStr(b);
+        if (startDateStr && startDateStr > dateStr) return;
+
+        const dob = b.date_of_birth ? new Date(b.date_of_birth) : null;
+        const ageInDays = dob ? Math.max(0, Math.floor((refTime - dob) / (1000 * 60 * 60 * 24))) : 0;
+        const count = Number(b.current_count) || 0;
+        const feedGuidelines = ((b.program?.guidelines) || [])
+          .filter(g => g.activity_type === 'FEED')
+          .sort((a, c) => a.days_after_birth - c.days_after_birth);
+
+        let activeFeed = null;
+        if (feedGuidelines.length > 0) {
+          activeFeed = feedGuidelines[0];
+          for (const fg of feedGuidelines) {
+            if (ageInDays >= fg.days_after_birth) {
+              activeFeed = fg;
+            } else {
+              break;
+            }
           }
         }
+
+        const dailyRate = Number(activeFeed?.daily_consumption_per_head) || 0;
+        const totalDailyFeed = Number((dailyRate * count).toFixed(2));
+        const fedInfo = dayMap.get(b.batch_id);
+        const hasRecord = Boolean(fedInfo);
+        const isSkipped = Boolean(fedInfo?.isSkipped);
+        const fedKg = isSkipped
+          ? 0
+          : (typeof fedInfo === 'object' && fedInfo?.kg !== null && fedInfo?.kg !== undefined
+              ? Number(fedInfo.kg)
+              : totalDailyFeed);
+        const fedTime = typeof fedInfo === 'object' ? fedInfo?.time : null;
+        const isAdjusted = hasRecord && !isSkipped && Math.abs(fedKg - totalDailyFeed) > 0.05;
+
+        if (activeFeed) {
+          totalGroups++;
+          if (hasRecord) resolvedGroups++;
+          else remainingKg += totalDailyFeed;
+        }
+
+        if (!includeFullDetails) return;
+
+        const upcomingMilestones = ((b.program?.guidelines) || [])
+          .filter(g => {
+            const type = (g.activity_type || '').toUpperCase();
+            if (type !== 'VACCINATION' && type !== 'SUPPLEMENT' && type !== 'MEDICATION' && type !== 'PROCEDURE') return false;
+            const daysAway = g.days_after_birth - ageInDays;
+            if (daysAway < 0 || daysAway > 14) return false;
+            if (g.guideline_id && completedMilestoneKeys.has(`${b.batch_id}::${g.guideline_id}`)) return false;
+            return true;
+          })
+          .map(g => ({
+            guideline_id: g.guideline_id,
+            activity_type: g.activity_type,
+            task_name: g.task_name,
+            item_id: g.item_id || g.inventory_items?.item_id || null,
+            item_name: g.inventory_items?.item_name || null,
+            unit_of_measure: g.inventory_items?.unit_of_measure || null,
+            days_after_birth: g.days_after_birth,
+            days_until_due: g.days_after_birth - ageInDays,
+            dosage_instructions: g.dosage_instructions || null,
+          }))
+          .sort((a, c) => a.days_until_due - c.days_until_due);
+
+        dayBatches.push({
+          batch_id: b.batch_id,
+          batch_tag: b.batch_tag,
+          current_count: count,
+          age_in_days: ageInDays,
+          status: b.status || null,
+          date_of_birth: b.date_of_birth || null,
+          pen_code: b.pen?.pen_code || null,
+          program_id: b.program?.program_id || b.assigned_program_id,
+          program_name: b.program?.name || null,
+          upcoming_milestones: upcomingMilestones,
+          current_feed: activeFeed ? {
+            guideline_id: activeFeed.guideline_id,
+            item_id: activeFeed.item_id || null,
+            inventory_items: activeFeed.inventory_items || null,
+            task_name: activeFeed.task_name,
+            daily_consumption_per_head: dailyRate,
+            total_daily_feed_kg: totalDailyFeed,
+            fed_today: hasRecord,
+            is_skipped: isSkipped,
+            fed_today_kg: Number(fedKg.toFixed(2)),
+            fed_time: fedTime,
+            is_adjusted: isAdjusted,
+          } : null,
+        });
+      });
+
+      let sowsOnDay = 0;
+      let boarsOnDay = 0;
+      breederPigs.forEach(p => {
+        const startDateStr = getEntityStartDateStr(p);
+        if (startDateStr && startDateStr > dateStr) return;
+        const g = String(p.gender || '').toUpperCase();
+        if (g.startsWith('F')) sowsOnDay++;
+        else if (g.startsWith('M')) boarsOnDay++;
+      });
+      const totalBreedersOnDay = sowsOnDay + boarsOnDay;
+      const breederFedRec = breederFedByDate.get(dateStr);
+      const breederFedOnDay = Boolean(breederFedRec?.fed);
+      const breederSkippedOnDay = !breederFedOnDay && breederSkippedDates.has(dateStr);
+      const breederResolved = breederFedOnDay || breederSkippedOnDay;
+
+      if (totalBreedersOnDay > 0) {
+        totalGroups++;
+        if (breederResolved) resolvedGroups++;
+        else remainingKg += Number((totalBreedersOnDay * 2.0).toFixed(1));
       }
-
-      const dailyRate = Number(activeFeed?.daily_consumption_per_head) || 0;
-      const totalDailyFeed = Number((dailyRate * count).toFixed(2));
-      const isFed = fedBatchLogsMap.has(b.batch_id);
-      const fedInfo = fedBatchLogsMap.get(b.batch_id);
-      const fedKg = typeof fedInfo === 'object' && fedInfo?.kg !== null && fedInfo?.kg !== undefined
-        ? Number(fedInfo.kg)
-        : totalDailyFeed;
-      const fedTime = typeof fedInfo === 'object' ? fedInfo?.time : null;
-      const isAdjusted = isFed && Math.abs(fedKg - totalDailyFeed) > 0.05;
-
-      const upcomingMilestones = ((b.program?.guidelines) || [])
-        .filter(g => {
-          const type = (g.activity_type || '').toUpperCase();
-          if (type !== 'VACCINATION' && type !== 'SUPPLEMENT' && type !== 'MEDICATION' && type !== 'PROCEDURE') return false;
-          const daysAway = g.days_after_birth - ageInDays;
-          if (daysAway < 0 || daysAway > 14) return false;
-          if (g.guideline_id && completedMilestoneKeys.has(`${b.batch_id}::${g.guideline_id}`)) return false;
-          return true;
-        })
-        .map(g => ({
-          guideline_id: g.guideline_id,
-          activity_type: g.activity_type,
-          task_name: g.task_name,
-          item_id: g.item_id || g.inventory_items?.item_id || null,
-          item_name: g.inventory_items?.item_name || null,
-          unit_of_measure: g.inventory_items?.unit_of_measure || null,
-          days_after_birth: g.days_after_birth,
-          days_until_due: g.days_after_birth - ageInDays,
-          dosage_instructions: g.dosage_instructions || null,
-        }))
-        .sort((a, c) => a.days_until_due - c.days_until_due);
 
       return {
-        batch_id: b.batch_id,
-        batch_tag: b.batch_tag,
-        current_count: count,
-        age_in_days: ageInDays,
-        status: b.status || null,
-        date_of_birth: b.date_of_birth || null,
-        pen_code: b.pen?.pen_code || null,
-        program_id: b.program?.program_id || b.assigned_program_id,
-        program_name: b.program?.name || null,
-        upcoming_milestones: upcomingMilestones,
-        current_feed: activeFeed ? {
-          guideline_id: activeFeed.guideline_id,
-          item_id: activeFeed.item_id || null,
-          inventory_items: activeFeed.inventory_items || null,
-          task_name: activeFeed.task_name,
-          daily_consumption_per_head: dailyRate,
-          total_daily_feed_kg: totalDailyFeed,
-          fed_today: isFed,
-          fed_today_kg: Number(fedKg.toFixed(2)),
-          fed_time: fedTime,
-          is_adjusted: isAdjusted,
-        } : null,
+        batches: dayBatches,
+        breederSummary: {
+          sows_count: sowsOnDay,
+          boars_count: boarsOnDay,
+          total_breeders: totalBreedersOnDay,
+          breeder_fed_today: breederResolved,
+          breeder_is_skipped: breederSkippedOnDay,
+          breeder_fed_today_kg: breederSkippedOnDay ? 0 : Number((breederFedRec?.kg || 0).toFixed(2)),
+          breeder_fed_time: breederFedRec?.time || null,
+          est_daily_feed_kg: Number((totalBreedersOnDay * 2.5).toFixed(1)),
+        },
+        totalGroups,
+        resolvedGroups,
+        unfedGroups: Math.max(0, totalGroups - resolvedGroups),
+        remainingKg: Number(remainingKg.toFixed(1)),
       };
-    });
-
-    const payload = {
-      batches: batchList,
-      breeder_summary: {
-        sows_count: sowsCount,
-        boars_count: boarsCount,
-        total_breeders: totalBreeders,
-        breeder_fed_today: breederFedToday,
-        breeder_fed_today_kg: Number(breederFedTodayKg.toFixed(2)),
-        breeder_fed_time: breederFedTime,
-        est_daily_feed_kg: Number((totalBreeders * 2.5).toFixed(1)),
-      }
     };
 
-    activeFeedBatchesCache = {
-      data: payload,
+    const dayResult = evaluateDay(requestedDate, true);
+    const missed_days = pastDates
+      .map(d => ({ date: d, ...evaluateDay(d, false) }))
+      .filter(d => d.unfedGroups > 0)
+      .map(d => ({
+        date: d.date,
+        unfed_groups: d.unfedGroups,
+        total_groups: d.totalGroups,
+        resolved_groups: d.resolvedGroups,
+        remaining_kg: d.remainingKg,
+      }));
+
+    const payload = {
+      batches: dayResult.batches,
+      breeder_summary: dayResult.breederSummary,
+      selected_date: requestedDate,
+      today_date: todayStr,
+      is_past_date: requestedDate !== todayStr,
+      missed_days,
+    };
+
+    activeFeedWindowCache = {
+      todayStr,
       timestamp: Date.now(),
+      evaluateDay,
+      missedDays: missed_days,
     };
 
     res.json(payload);
@@ -1164,7 +1350,14 @@ function evaluateFeedStockDeduction(invItem, rawKg, explicitDeduction = null) {
 // Log feeding for the breeding herd (sows & boars) and deduct from inventory
 router.post('/api/growth/log-breeder-feed', verifyAuth, async (req, res) => {
   try {
-    const { item_id, amount_kg, head_count, performed_by } = req.body;
+    const { item_id, amount_kg, head_count, performed_by, feed_date } = req.body;
+    const dateCheck = validateOptionalPastFeedDate(feed_date);
+    if (!dateCheck.valid) {
+      return res.status(400).json({ error: dateCheck.error });
+    }
+    const { isBackdated, targetDateStr, bounds } = dateCheck;
+    const targetIso = isBackdated ? bounds.noonIso : null;
+
     const staffName = req.isAdmin ? (performed_by || req.userName || 'Admin') : req.userName;
     const rawKg = parseFloat(amount_kg);
 
@@ -1194,22 +1387,33 @@ router.post('/api/growth/log-breeder-feed', verifyAuth, async (req, res) => {
       });
     }
 
+    // If logging a backdated feeding, clear any prior skip dismissal for that missed date
+    if (isBackdated) {
+      await db
+        .from('activity_logs')
+        .delete()
+        .eq('event_title', 'Breeder Feed Skipped')
+        .ilike('event_desc', `%[DATE:${targetDateStr}]%`);
+    }
+
     // 3. Deduct stock and record audit transaction
     const headsText = head_count ? ` (${head_count} heads)` : '';
+    const dateTag = isBackdated ? ` [DATE:${targetDateStr}]` : '';
     const deductionResult = await deductInventoryStock({
       db,
       itemId: item_id,
       quantity: deductionQty,
-      notes: `Used in Feeding - Sows & Boars${headsText} (${rawKg} kg fed) • By: ${staffName}`,
+      notes: `Used in Feeding - Sows & Boars${headsText} (${rawKg} kg fed)${dateTag} • By: ${staffName}`,
       performedBy: staffName,
       userId: req.user?.id || null,
+      createdAt: targetIso,
     });
 
     await logGrowthActivity({
       name: staffName,
       email: req.userEmail,
-      title: 'Breeder Feed Logged',
-      desc: `Fed Breeder Herd${headsText} ${rawKg} kg of ${invItem.item_name} (deducted ${deductionQty} ${invItem.unit_of_measure}).`,
+      title: isBackdated ? 'Missed Breeder Feed Logged' : 'Breeder Feed Logged',
+      desc: `Fed Breeder Herd${headsText} ${rawKg} kg of ${invItem.item_name} (deducted ${deductionQty} ${invItem.unit_of_measure})${isBackdated ? ` for ${targetDateStr}` : ''}.`,
     });
 
     invalidateActiveFeedBatchesCache();
@@ -1370,18 +1574,100 @@ router.get('/api/growth/batches', verifyAuth, async (req, res) => {
   }
 });
 
+// POST /api/growth/skip-feed
+// Dismiss a missed feeding from the past 7 days without deducting inventory stock
+router.post('/api/growth/skip-feed', verifyAuth, async (req, res) => {
+  try {
+    const { batch_id, guideline_id, is_breeder, feed_date } = req.body;
+    const todayStr = getManilaDateStr();
+    const pastDates = getPastManilaDateStrs(todayStr, 7);
+
+    if (!feed_date || !pastDates.includes(String(feed_date))) {
+      return res.status(400).json({ error: 'Skipping is only allowed for missed dates within the past 7 days.' });
+    }
+
+    const bounds = getManilaDayBounds(feed_date);
+    const actorName = req.isAdmin ? (req.userName || 'Admin') : (req.userName || 'Staff');
+
+    if (is_breeder) {
+      await db.from('activity_logs').insert({
+        timestamp: bounds.noonIso,
+        user_name: actorName,
+        user_email: req.userEmail || 'staff@swinesync.ag',
+        user_initials: 'ST',
+        user_bg_color: 'bg-slate-100 text-slate-700',
+        event_title: 'Breeder Feed Skipped',
+        event_desc: `[DATE:${feed_date}] Dismissed missed feeding for Breeder Herd (no stock deducted).`,
+        status: 'SUCCESS',
+      });
+      invalidateActiveFeedBatchesCache();
+      return res.json({ success: true, message: `Dismissed missed breeder feeding for ${feed_date}.` });
+    }
+
+    if (!batch_id) {
+      return res.status(400).json({ error: 'batch_id or is_breeder is required.' });
+    }
+
+    const { data: existingLogs } = await db
+      .from('batch_activity_logs')
+      .select('log_id, notes')
+      .eq('batch_id', batch_id)
+      .eq('activity_type', 'FEED')
+      .gte('recorded_at', bounds.startIso)
+      .lte('recorded_at', bounds.endIso);
+
+    if (existingLogs && existingLogs.length > 0) {
+      invalidateActiveFeedBatchesCache();
+      return res.json({ success: true, message: 'Already resolved for this date.' });
+    }
+
+    const { error: insertErr } = await db.from('batch_activity_logs').insert({
+      batch_id,
+      activity_type: 'FEED',
+      guideline_id: guideline_id || null,
+      amount_given: 0,
+      performed_by: actorName,
+      recorded_at: bounds.noonIso,
+      notes: `[SKIPPED] [DATE:${feed_date}] Dismissed missed feeding`,
+    });
+
+    if (insertErr) throw insertErr;
+
+    await logGrowthActivity({
+      name: actorName,
+      email: req.userEmail,
+      title: 'Missed Feeding Dismissed',
+      desc: `Dismissed missed feeding for ${feed_date} (no stock deducted).`,
+      bgColor: 'bg-slate-100 text-slate-700',
+    });
+
+    invalidateActiveFeedBatchesCache();
+    return res.json({ success: true, message: `Dismissed missed feeding for ${feed_date}.` });
+  } catch (err) {
+    console.error('[skip-feed] error:', err);
+    return res.status(500).json({ error: err.message });
+  }
+});
+
 // POST /api/growth/undo-feed
 router.post('/api/growth/undo-feed', verifyAdmin, async (req, res) => {
   try {
-    const { batch_id, is_breeder } = req.body;
-    const startOfTodayIso = getStartOfTodayIso();
+    const { batch_id, is_breeder, feed_date } = req.body;
+    const targetDateStr = feed_date && /^\d{4}-\d{2}-\d{2}$/.test(String(feed_date))
+      ? String(feed_date)
+      : getManilaDateStr();
+    const bounds = getManilaDayBounds(targetDateStr);
+    if (!bounds) {
+      return res.status(400).json({ error: 'Invalid feed_date parameter.' });
+    }
 
     if (is_breeder) {
-      // Find today's breeder inventory transactions
+      // Reverse breeder inventory transactions within the target date bounds
       const { data: bTxs } = await db
         .from('inventory_transactions')
         .select('*')
-        .gte('created_at', startOfTodayIso)
+        .gte('created_at', bounds.startIso)
+        .lte('created_at', bounds.endIso)
         .or('notes.ilike.%Sows & Boars%,notes.ilike.%Breeder Herd%');
 
       if (bTxs && bTxs.length > 0) {
@@ -1397,6 +1683,15 @@ router.post('/api/growth/undo-feed', verifyAdmin, async (req, res) => {
           await db.from('inventory_transactions').delete().eq('transaction_id', tx.transaction_id);
         }
       }
+
+      // Also clear any skipped breeder dismissal entry for this date
+      await db
+        .from('activity_logs')
+        .delete()
+        .eq('event_title', 'Breeder Feed Skipped')
+        .gte('timestamp', bounds.startIso)
+        .lte('timestamp', bounds.endIso);
+
       invalidateActiveFeedBatchesCache();
       return res.json({ success: true, message: 'Breeder feeding undone' });
     }
@@ -1405,29 +1700,32 @@ router.post('/api/growth/undo-feed', verifyAdmin, async (req, res) => {
       return res.status(400).json({ error: 'batch_id required' });
     }
 
-    // 1. Delete today's batch_activity_logs for this batch (activity_type = 'FEED')
+    // 1. Delete batch_activity_logs for this batch within target date bounds (activity_type = 'FEED')
     await db
       .from('batch_activity_logs')
       .delete()
       .eq('batch_id', batch_id)
       .eq('activity_type', 'FEED')
-      .gte('recorded_at', startOfTodayIso);
+      .gte('recorded_at', bounds.startIso)
+      .lte('recorded_at', bounds.endIso);
 
-    // 2. Revert today's growth_tasks for this batch
+    // 2. Revert growth_tasks completed within target date bounds for this batch
     await db
       .from('growth_tasks')
       .update({ status: 'pending', completed_at: null })
       .eq('batch_id', batch_id)
       .eq('activity_type', 'FEED')
-      .gte('completed_at', startOfTodayIso);
+      .gte('completed_at', bounds.startIso)
+      .lte('completed_at', bounds.endIso);
 
-    // 3. Find batch tag to locate and reverse inventory transaction
+    // 3. Find batch tag to locate and reverse inventory transaction within target date bounds
     const { data: bRow } = await db.from('piglet_batches').select('batch_tag').eq('batch_id', batch_id).single();
     if (bRow?.batch_tag) {
       const { data: rawTxs } = await db
         .from('inventory_transactions')
         .select('*')
-        .gte('created_at', startOfTodayIso)
+        .gte('created_at', bounds.startIso)
+        .lte('created_at', bounds.endIso)
         .ilike('notes', `%${bRow.batch_tag}%`);
 
       const txs = (rawTxs || []).filter(tx => isFeedingTransactionNote(tx.notes) && matchesBatchTag(tx.notes, bRow.batch_tag));
@@ -1459,7 +1757,7 @@ router.post('/api/growth/undo-feed', verifyAdmin, async (req, res) => {
 // Record an activity/feed for a batch
 router.post('/api/growth/logs', verifyAuth, async (req, res) => {
   try {
-    const { batch_id, activity_type, guideline_id, amount_given, item_id, quantity_deducted, performed_by } = req.body;
+    const { batch_id, activity_type, guideline_id, amount_given, item_id, quantity_deducted, performed_by, feed_date } = req.body;
     const normalizedType = String(activity_type || '').toUpperCase();
 
     if (!req.isAdmin && normalizedType !== 'FEED') {
@@ -1467,6 +1765,15 @@ router.post('/api/growth/logs', verifyAuth, async (req, res) => {
         error: 'Staff must submit vaccination or medication records through Health Management for administrator approval.'
       });
     }
+
+    const dateCheck = normalizedType === 'FEED'
+      ? validateOptionalPastFeedDate(feed_date)
+      : { valid: true, isBackdated: false, targetDateStr: getManilaDateStr(), bounds: null };
+    if (!dateCheck.valid) {
+      return res.status(400).json({ error: dateCheck.error });
+    }
+    const { isBackdated, targetDateStr, bounds } = dateCheck;
+    const targetIso = isBackdated ? bounds.noonIso : null;
 
     const actorName = req.isAdmin ? (performed_by || req.userName || 'System') : req.userName;
 
@@ -1501,6 +1808,18 @@ router.post('/api/growth/logs', verifyAuth, async (req, res) => {
           }
         }
       }
+
+      // If replacing a prior skip record on a missed date, remove the placeholder skip row first
+      if (isBackdated && batch_id && bounds) {
+        await db
+          .from('batch_activity_logs')
+          .delete()
+          .eq('batch_id', batch_id)
+          .eq('activity_type', 'FEED')
+          .gte('recorded_at', bounds.startIso)
+          .lte('recorded_at', bounds.endIso)
+          .ilike('notes', '[SKIPPED]%');
+      }
     }
 
     let logResult = null;
@@ -1510,7 +1829,11 @@ router.post('/api/growth/logs', verifyAuth, async (req, res) => {
         activity_type,
         guideline_id: guideline_id || null,
         amount_given: amount_given || 0,
-        performed_by: actorName
+        performed_by: actorName,
+        ...(targetIso ? {
+          recorded_at: targetIso,
+          notes: `[DATE:${targetDateStr}] Late feeding log`,
+        } : {}),
       }).select().single();
       if (error) {
         console.warn('[Growth Log] batch_activity_logs insert warning:', error.message);
@@ -1521,20 +1844,22 @@ router.post('/api/growth/logs', verifyAuth, async (req, res) => {
       console.warn('[Growth Log] batch_activity_logs insert skipped:', insertErr.message);
     }
 
-    // Complete corresponding task in growth_tasks if present
-    try {
-      if (batch_id && activity_type) {
-        await db
-          .from('growth_tasks')
-          .update({
-            status: 'completed',
-            completed_at: new Date().toISOString()
-          })
-          .eq('batch_id', batch_id)
-          .eq('activity_type', activity_type);
+    // Complete corresponding task in growth_tasks when logging today's feeding
+    if (!isBackdated) {
+      try {
+        if (batch_id && activity_type) {
+          await db
+            .from('growth_tasks')
+            .update({
+              status: 'completed',
+              completed_at: new Date().toISOString()
+            })
+            .eq('batch_id', batch_id)
+            .eq('activity_type', activity_type);
+        }
+      } catch (taskErr) {
+        console.warn('[Growth Log] growth_tasks update note:', taskErr.message);
       }
-    } catch (taskErr) {
-      console.warn('[Growth Log] growth_tasks update note:', taskErr.message);
     }
 
     // Fetch the task name and item_id from the guideline if available
@@ -1600,13 +1925,15 @@ router.post('/api/growth/logs', verifyAuth, async (req, res) => {
     // Deduct from inventory if item is linked and quantity > 0
     if (resolvedItemId && deductionAmount && deductionAmount > 0) {
       const kgNote = amount_given > 0 ? ` (${amount_given} kg fed)` : '';
+      const dateTag = isBackdated ? ` [DATE:${targetDateStr}]` : '';
       await deductInventoryStock({
         db,
         itemId: resolvedItemId,
         quantity: deductionAmount,
-        notes: `Used in Feeding - ${batchTag}${kgNote} • By: ${actorName}`,
+        notes: `Used in Feeding - ${batchTag}${kgNote}${dateTag} • By: ${actorName}`,
         performedBy: actorName,
         userId: req.user?.id || null,
+        createdAt: targetIso,
       }).catch(err => console.warn('[Growth Log] Stock deduction skipped/failed:', err.message));
     }
 
@@ -1617,8 +1944,8 @@ router.post('/api/growth/logs', verifyAuth, async (req, res) => {
       await logGrowthActivity({
         name: actorName,
         email: req.userEmail,
-        title: 'Daily Feeding Logged',
-        desc: `Logged ${amount_given || 0} kg feed for ${batchTag}${deductedText}.`,
+        title: isBackdated ? 'Missed Feeding Logged' : 'Daily Feeding Logged',
+        desc: `Logged ${amount_given || 0} kg feed for ${batchTag}${deductedText}${isBackdated ? ` for ${targetDateStr}` : ''}.`,
       });
     }
 

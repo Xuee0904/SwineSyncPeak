@@ -11,6 +11,7 @@ import HealthManagement from './HealthManagement';
 import InventoryManagement from './InventoryManagement';
 import TransactionRecords from './TransactionRecords';
 import PigSnout from '../components/common/PigSnout';
+import ChangePasswordModal from '../components/ChangePasswordModal';
 import { supabase } from '../supabaseClient';
 import { toast } from '../utils/toast';
 import { isAdminUser, canAccessTab, isValidTab } from '../utils/rbac';
@@ -27,10 +28,56 @@ import {
   Users, HeartPulse, Grid3X3, ArrowRight,
   CheckCircle2, RefreshCw, Calendar, Check,
   Dna, TrendingUp, Activity, MapPin, Plus, Syringe,
-  Wheat, Package,
+  Wheat, Package, ChevronDown, KeyRound,
 } from 'lucide-react';
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || '';
+const FEEDING_CUTOFF_HOUR = 18; // 6:00 PM local time daily feeding cutoff
+const DASHBOARD_STALE_MS = 15000;
+const DASHBOARD_FOCUS_COOLDOWN_MS = 20000;
+const APPROVAL_COOLDOWN_MS = 15000;
+const FEEDING_FOCUS_COOLDOWN_MS = 20000;
+
+function computeFeedingStatus(activeBatches = [], breederSummary = null, missedDays = []) {
+  const fedBatchesCount = activeBatches.filter(b => b.current_feed?.fed_today).length;
+  const totalBatchesCount = activeBatches.length;
+  const breederHeadCount = breederSummary?.total_breeders || 0;
+  const hasBreeder = !!breederSummary && breederHeadCount > 0;
+  const totalGroups = totalBatchesCount + (hasBreeder ? 1 : 0);
+  const fedGroups = fedBatchesCount + (hasBreeder && breederSummary.breeder_fed_today ? 1 : 0);
+  const allFedToday = totalGroups > 0 && fedGroups >= totalGroups;
+
+  const unfedBatchesKg = activeBatches.reduce((sum, b) => (
+    b.current_feed && !b.current_feed.fed_today
+      ? sum + (Number(b.current_feed.total_daily_feed_kg) || 0)
+      : sum
+  ), 0);
+
+  let savedBreederRate = 2.0;
+  try {
+    const saved = localStorage.getItem('swinesync_breeder_rate_per_head');
+    if (saved) savedBreederRate = parseFloat(saved) || 2.0;
+  } catch {
+    // ignore storage access issues
+  }
+
+  const unfedBreederKg = hasBreeder && !breederSummary.breeder_fed_today
+    ? Number((breederHeadCount * savedBreederRate).toFixed(1))
+    : 0;
+  const remainingKg = Number((unfedBatchesKg + unfedBreederKg).toFixed(1));
+  const safeMissedDays = Array.isArray(missedDays) ? missedDays : [];
+
+  return {
+    totalGroups,
+    fedGroups,
+    unfedGroups: Math.max(0, totalGroups - fedGroups),
+    remainingKg,
+    allFedToday,
+    missedDaysCount: safeMissedDays.length,
+    totalMissedGroups: safeMissedDays.reduce((s, d) => s + (Number(d.unfed_groups) || 0), 0),
+    latestMissedDate: safeMissedDays[0]?.date || null,
+  };
+}
 
 const getModuleIcon = (tabId) => {
   for (const item of NAV_ITEMS) {
@@ -195,6 +242,20 @@ export default function Dashboard({ scrollToSection, loggedInUser, onLogout }) {
     setActiveTab(nextTab);
   }, [loggedInUser]);
 
+  const navigateWithOptionalFeedDate = useCallback((targetTab, targetFeedDate = null) => {
+    if (targetFeedDate) {
+      try {
+        sessionStorage.setItem('swinesync_target_feed_date', targetFeedDate);
+      } catch {
+        // ignore storage errors
+      }
+      window.dispatchEvent(new CustomEvent('swinesync_select_feed_date', { detail: { date: targetFeedDate } }));
+    }
+    if (targetTab) {
+      handleTabChange(targetTab);
+    }
+  }, [handleTabChange]);
+
   // Live Module Data States
   const [pigStats, setPigStats] = useState({
     total: 0, sows: 0, boars: 0, piglets: 0, batches: 0, healthy: 0, sick: 0, quarantine: 0,
@@ -215,6 +276,17 @@ export default function Dashboard({ scrollToSection, loggedInUser, onLogout }) {
   const [inventoryLoading, setInventoryLoading] = useState(true);
   const [pendingApprovalsCount, setPendingApprovalsCount] = useState(0);
   const [pendingApprovalsList, setPendingApprovalsList] = useState([]);
+  const [feedingStatus, setFeedingStatus] = useState({
+    totalGroups: 0,
+    fedGroups: 0,
+    unfedGroups: 0,
+    remainingKg: 0,
+    allFedToday: true,
+    missedDaysCount: 0,
+    totalMissedGroups: 0,
+    latestMissedDate: null,
+  });
+  const [currentTime, setCurrentTime] = useState(() => new Date());
 
   // Calendar State (Defaults to current local date)
   const [calMonth, setCalMonth] = useState(() => {
@@ -263,12 +335,51 @@ export default function Dashboard({ scrollToSection, loggedInUser, onLogout }) {
     };
   }, [notifOpen]);
 
-  // ─── Parallel Live Data Synchronizer ───
-  const loadDashboardData = async () => {
-    setDashboardLoading(true);
-    setInventoryLoading(true);
+  // Header account menu & Change Password modal
+  const [profileMenuOpen, setProfileMenuOpen] = useState(false);
+  const [isChangePasswordOpen, setIsChangePasswordOpen] = useState(false);
+  const profileMenuRef = useRef(null);
 
-    try {
+  useEffect(() => {
+    if (!profileMenuOpen) return;
+    const handleClickOutside = (e) => {
+      if (profileMenuRef.current && !profileMenuRef.current.contains(e.target)) {
+        setProfileMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (e) => {
+      if (e.key === 'Escape') setProfileMenuOpen(false);
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [profileMenuOpen]);
+
+  // Parallel Live Data Synchronizer
+  const lastDashboardSyncRef = useRef(0);
+  const dashboardInFlightRef = useRef(null);
+  const dashboardDirtyRef = useRef(true);
+  const lastApprovalSyncRef = useRef(0);
+  const lastApprovalAdminRef = useRef(isAdmin);
+  const approvalInFlightRef = useRef(null);
+  const lastFeedingSyncRef = useRef(0);
+  const feedingInFlightRef = useRef(null);
+
+  const loadDashboardData = useCallback(async ({ showSkeleton = true } = {}) => {
+    if (dashboardInFlightRef.current) {
+      return dashboardInFlightRef.current;
+    }
+
+    if (showSkeleton) {
+      setDashboardLoading(true);
+      setInventoryLoading(true);
+    }
+
+    const run = (async () => {
+      try {
       const [
         statsRes,
         pensRes,
@@ -602,32 +713,16 @@ export default function Dashboard({ scrollToSection, loggedInUser, onLogout }) {
       tasks.sort((a, b) => urgencyWeight(a.urgency) - urgencyWeight(b.urgency));
 
       // Pin Today's Daily Feeding at the top of Live Action Center
-      const fedBatchesCount = activeBatches.filter(b => b.current_feed?.fed_today).length;
-      const totalBatchesCount = activeBatches.length;
-      const breederHeadCount = breederSummary?.total_breeders || 0;
-      const hasBreeder = !!breederSummary && breederHeadCount > 0;
-      const totalFeedGroups = totalBatchesCount + (hasBreeder ? 1 : 0);
-      const fedFeedGroups = fedBatchesCount + (hasBreeder && breederSummary.breeder_fed_today ? 1 : 0);
+      const computedFeeding = computeFeedingStatus(
+        activeBatches,
+        breederSummary,
+        Array.isArray(growthData?.missed_days) ? growthData.missed_days : []
+      );
+      setFeedingStatus(computedFeeding);
 
-      if (totalFeedGroups > 0) {
-        const allFedToday = fedFeedGroups >= totalFeedGroups;
-        const unfedBatchesKg = activeBatches.reduce((sum, b) => (
-          b.current_feed && !b.current_feed.fed_today
-            ? sum + (Number(b.current_feed.total_daily_feed_kg) || 0)
-            : sum
-        ), 0);
-        let savedBreederRate = 2.0;
-        try {
-          const saved = localStorage.getItem('swinesync_breeder_rate_per_head');
-          if (saved) savedBreederRate = parseFloat(saved) || 2.0;
-        } catch {
-          // ignore storage access issues
-        }
-        const unfedBreederKg = hasBreeder && !breederSummary.breeder_fed_today
-          ? Number((breederHeadCount * savedBreederRate).toFixed(1))
-          : 0;
-        const totalRemainingKg = Number((unfedBatchesKg + unfedBreederKg).toFixed(1));
-        const groupsLabel = `${totalFeedGroups} ${totalFeedGroups === 1 ? 'group' : 'groups'}`;
+      if (computedFeeding.totalGroups > 0) {
+        const { totalGroups, fedGroups, remainingKg, allFedToday } = computedFeeding;
+        const groupsLabel = `${totalGroups} ${totalGroups === 1 ? 'group' : 'groups'}`;
 
         tasks.unshift({
           id: 'daily_feeding_pinned',
@@ -635,13 +730,35 @@ export default function Dashboard({ scrollToSection, loggedInUser, onLogout }) {
           pen: null,
           sub: allFedToday
             ? `All ${groupsLabel} fed today • Routine feeding complete`
-            : `${fedFeedGroups} of ${totalFeedGroups} fed${totalRemainingKg > 0 ? ` • ${totalRemainingKg.toFixed(1)} kg remaining` : ' • Action needed today'}`,
+            : `${fedGroups} of ${totalGroups} fed${remainingKg > 0 ? ` • ${remainingKg.toFixed(1)} kg remaining` : ' • Action needed today'}`,
           urgency: allFedToday ? 'ALL FED' : 'DUE TODAY',
           actionLabel: allFedToday ? 'View Log' : 'Feed Herd',
           targetTab: 'growth',
           category: 'Feeding',
           completed: allFedToday,
         });
+      }
+
+      if (computedFeeding.missedDaysCount > 0) {
+        const missedAction = {
+          id: 'missed_feeding_past',
+          text: computedFeeding.missedDaysCount === 1
+            ? 'Missed Feeding (1 Past Day)'
+            : `Missed Feedings (${computedFeeding.missedDaysCount} Past Days)`,
+          pen: null,
+          sub: `${computedFeeding.totalMissedGroups} unfed ${computedFeeding.totalMissedGroups === 1 ? 'group' : 'groups'} in the last 7 days • Tap to log or skip`,
+          urgency: 'OVERDUE',
+          actionLabel: 'Log Missed',
+          targetTab: 'growth',
+          targetFeedDate: computedFeeding.latestMissedDate,
+          category: 'Feeding',
+          completed: false,
+        };
+        if (tasks[0]?.id === 'daily_feeding_pinned') {
+          tasks.splice(1, 0, missedAction);
+        } else {
+          tasks.unshift(missedAction);
+        }
       }
 
       setBaseActionItems(tasks);
@@ -786,72 +903,186 @@ export default function Dashboard({ scrollToSection, loggedInUser, onLogout }) {
         })
         .slice(0, 5);
 
-      setDashboardInventory(enrichedInv);
-    } catch (err) {
-      console.warn('[Dashboard] Error syncing live modules:', err);
-    } finally {
-      setDashboardLoading(false);
-      setInventoryLoading(false);
-    }
-  };
-
-  const loadApprovalSummary = useCallback(async () => {
-    try {
-      const countRes = await fetch(`${API_BASE}/api/approvals/pending-count`);
-      if (countRes.ok) {
-        const countJson = await countRes.json().catch(() => ({}));
-        setPendingApprovalsCount(Number(countJson.count) || 0);
+        setDashboardInventory(enrichedInv);
+      } catch (err) {
+        console.warn('[Dashboard] Error syncing live modules:', err);
+      } finally {
+        const syncedAt = Date.now();
+        lastDashboardSyncRef.current = syncedAt;
+        lastFeedingSyncRef.current = syncedAt;
+        dashboardDirtyRef.current = false;
+        dashboardInFlightRef.current = null;
+        setDashboardLoading(false);
+        setInventoryLoading(false);
       }
+    })();
 
-      if (isAdmin) {
-        const listRes = await fetch(`${API_BASE}/api/approvals?status=pending`);
-        if (listRes.ok) {
-          const listJson = await listRes.json().catch(() => ({}));
-          setPendingApprovalsList(Array.isArray(listJson.data) ? listJson.data : []);
+    dashboardInFlightRef.current = run;
+    return run;
+  }, []);
+
+  const loadApprovalSummary = useCallback(async (opts = {}) => {
+    const force = Boolean(opts?.force);
+    const now = Date.now();
+    const adminChanged = lastApprovalAdminRef.current !== isAdmin;
+    if (!force && !adminChanged && lastApprovalSyncRef.current && (now - lastApprovalSyncRef.current < APPROVAL_COOLDOWN_MS)) {
+      return;
+    }
+    if (!force && !adminChanged && approvalInFlightRef.current) {
+      return approvalInFlightRef.current;
+    }
+
+    const run = (async () => {
+      try {
+        const countRes = await fetch(`${API_BASE}/api/approvals/pending-count`);
+        if (countRes.ok) {
+          const countJson = await countRes.json().catch(() => ({}));
+          setPendingApprovalsCount(Number(countJson.count) || 0);
         }
-      } else {
-        setPendingApprovalsList([]);
+
+        if (isAdmin) {
+          const listRes = await fetch(`${API_BASE}/api/approvals?status=pending`);
+          if (listRes.ok) {
+            const listJson = await listRes.json().catch(() => ({}));
+            setPendingApprovalsList(Array.isArray(listJson.data) ? listJson.data : []);
+          }
+        } else {
+          setPendingApprovalsList([]);
+        }
+      } catch {
+        // ignore background summary fetch failures
+      } finally {
+        lastApprovalSyncRef.current = Date.now();
+        lastApprovalAdminRef.current = isAdmin;
+        approvalInFlightRef.current = null;
       }
-    } catch {
-      // ignore background summary fetch failures
-    }
+    })();
+
+    approvalInFlightRef.current = run;
+    return run;
   }, [isAdmin]);
 
   useEffect(() => {
     loadApprovalSummary();
-    const handleApprovalSync = () => loadApprovalSummary();
-    window.addEventListener('swinesync:approvals-updated', handleApprovalSync);
-    window.addEventListener('swinesync_data_updated', handleApprovalSync);
-    window.addEventListener('focus', handleApprovalSync);
+    const handleForceApprovalSync = () => loadApprovalSummary({ force: true });
+    const handleFocusApprovalSync = () => loadApprovalSummary();
+    window.addEventListener('swinesync:approvals-updated', handleForceApprovalSync);
+    window.addEventListener('swinesync_data_updated', handleForceApprovalSync);
+    window.addEventListener('focus', handleFocusApprovalSync);
     return () => {
-      window.removeEventListener('swinesync:approvals-updated', handleApprovalSync);
-      window.removeEventListener('swinesync_data_updated', handleApprovalSync);
-      window.removeEventListener('focus', handleApprovalSync);
+      window.removeEventListener('swinesync:approvals-updated', handleForceApprovalSync);
+      window.removeEventListener('swinesync_data_updated', handleForceApprovalSync);
+      window.removeEventListener('focus', handleFocusApprovalSync);
     };
   }, [loadApprovalSummary, activeTab]);
+
+  // Mark dashboard dirty when cross-module edits happen while viewing another tab
+  useEffect(() => {
+    const markDirty = () => {
+      dashboardDirtyRef.current = true;
+    };
+    window.addEventListener('swinesync_feeding_updated', markDirty);
+    window.addEventListener('swinesync_inventory_updated', markDirty);
+    window.addEventListener('swinesync_data_updated', markDirty);
+    window.addEventListener('swinesync:approvals-updated', markDirty);
+    return () => {
+      window.removeEventListener('swinesync_feeding_updated', markDirty);
+      window.removeEventListener('swinesync_inventory_updated', markDirty);
+      window.removeEventListener('swinesync_data_updated', markDirty);
+      window.removeEventListener('swinesync:approvals-updated', markDirty);
+    };
+  }, []);
 
   useEffect(() => {
     if (activeTab !== 'dashboard') return;
 
-    loadDashboardData();
+    const isStale = !lastDashboardSyncRef.current
+      || dashboardDirtyRef.current
+      || (Date.now() - lastDashboardSyncRef.current > DASHBOARD_STALE_MS);
 
-    // Automatically re-sync live dashboard data when returning to tab, window focus, or cross-module updates
-    const handleRefresh = () => {
-      loadDashboardData();
+    if (isStale) {
+      loadDashboardData({ showSkeleton: true });
+    }
+
+    // Stale-while-revalidate on window focus (throttled) and cross-module updates without blanking to skeletons
+    const handleFocusRefresh = () => {
+      if (Date.now() - lastDashboardSyncRef.current > DASHBOARD_FOCUS_COOLDOWN_MS) {
+        loadDashboardData({ showSkeleton: false });
+      }
     };
 
-    window.addEventListener('focus', handleRefresh);
-    window.addEventListener('swinesync_feeding_updated', handleRefresh);
-    window.addEventListener('swinesync_inventory_updated', handleRefresh);
-    window.addEventListener('swinesync_data_updated', handleRefresh);
+    const handleMutationRefresh = () => {
+      loadDashboardData({ showSkeleton: false });
+    };
+
+    window.addEventListener('focus', handleFocusRefresh);
+    window.addEventListener('swinesync_feeding_updated', handleMutationRefresh);
+    window.addEventListener('swinesync_inventory_updated', handleMutationRefresh);
+    window.addEventListener('swinesync_data_updated', handleMutationRefresh);
 
     return () => {
-      window.removeEventListener('focus', handleRefresh);
-      window.removeEventListener('swinesync_feeding_updated', handleRefresh);
-      window.removeEventListener('swinesync_inventory_updated', handleRefresh);
-      window.removeEventListener('swinesync_data_updated', handleRefresh);
+      window.removeEventListener('focus', handleFocusRefresh);
+      window.removeEventListener('swinesync_feeding_updated', handleMutationRefresh);
+      window.removeEventListener('swinesync_inventory_updated', handleMutationRefresh);
+      window.removeEventListener('swinesync_data_updated', handleMutationRefresh);
     };
-  }, [activeTab]);
+  }, [activeTab, loadDashboardData]);
+
+  // Keep current time ticking every minute so the 6:00 PM feeding cutoff triggers live
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setCurrentTime(new Date());
+    }, 60000);
+    return () => clearInterval(timer);
+  }, []);
+
+  // Keep header feeding notification status in sync even when viewing non-dashboard tabs
+  useEffect(() => {
+    let active = true;
+    const syncFeeding = async ({ force = false } = {}) => {
+      const now = Date.now();
+      if (!force && (dashboardInFlightRef.current || (lastFeedingSyncRef.current && now - lastFeedingSyncRef.current < FEEDING_FOCUS_COOLDOWN_MS))) {
+        return;
+      }
+      if (!force && feedingInFlightRef.current) {
+        return feedingInFlightRef.current;
+      }
+
+      const run = (async () => {
+        try {
+          const res = await fetch(`${API_BASE}/api/growth/active-feed-batches`);
+          if (!res.ok || !active) return;
+          const raw = await res.json();
+          const batches = Array.isArray(raw) ? raw : (raw?.batches || []);
+          const breeder = Array.isArray(raw) ? null : (raw?.breeder_summary || null);
+          const missedDays = Array.isArray(raw) ? [] : (raw?.missed_days || []);
+          if (active) {
+            setFeedingStatus(computeFeedingStatus(batches, breeder, missedDays));
+          }
+        } catch {
+          // ignore background sync errors
+        } finally {
+          lastFeedingSyncRef.current = Date.now();
+          feedingInFlightRef.current = null;
+        }
+      })();
+
+      feedingInFlightRef.current = run;
+      return run;
+    };
+
+    const handleForceFeedingSync = () => syncFeeding({ force: true });
+    const handleFocusFeedingSync = () => syncFeeding();
+
+    syncFeeding();
+    window.addEventListener('swinesync_feeding_updated', handleForceFeedingSync);
+    window.addEventListener('focus', handleFocusFeedingSync);
+    return () => {
+      active = false;
+      window.removeEventListener('swinesync_feeding_updated', handleForceFeedingSync);
+      window.removeEventListener('focus', handleFocusFeedingSync);
+    };
+  }, []);
 
   // Calendar Helpers
   const firstDay = new Date(calMonth.year, calMonth.month, 1).getDay();
@@ -942,12 +1173,43 @@ export default function Dashboard({ scrollToSection, loggedInUser, onLogout }) {
     return [summaryRow, ...baseActionItems];
   }, [isAdmin, pendingApprovalsCount, baseActionItems]);
 
-  const now = new Date();
+  const now = currentTime;
   const isCurrentMonthView = calMonth.year === now.getFullYear() && calMonth.month === now.getMonth();
   const pendingActionCount = actionItems.filter(item => !item.completed).length;
 
-  // Notifications: derived from live health alerts + pending action items (most urgent first)
+  const todayDateKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+  const isFeedingExpired =
+    feedingStatus.totalGroups > 0 &&
+    !feedingStatus.allFedToday &&
+    now.getHours() >= FEEDING_CUTOFF_HOUR;
+
+  // Notifications: derived from missed past feedings + expired daily feeding + approvals + health alerts + pending actions
   const allNotifications = [
+    ...(feedingStatus.missedDaysCount > 0
+      ? [{
+          id: `feeding_missed_${feedingStatus.latestMissedDate}_${feedingStatus.totalMissedGroups}`,
+          title: feedingStatus.missedDaysCount === 1
+            ? 'Missed Feeding • 1 Past Day'
+            : `Missed Feeding • ${feedingStatus.missedDaysCount} Past Days`,
+          sub: `${feedingStatus.totalMissedGroups} unfed ${feedingStatus.totalMissedGroups === 1 ? 'group' : 'groups'} in the last 7 days • Tap to log or skip`,
+          targetTab: 'growth',
+          targetFeedDate: feedingStatus.latestMissedDate,
+          level: 'high',
+          icon: Wheat,
+        }]
+      : []),
+    ...(isFeedingExpired
+      ? [{
+          id: `feeding_expired_${todayDateKey}`,
+          title: 'Feeding Not Done Today',
+          sub: feedingStatus.fedGroups === 0
+            ? `Past 6:00 PM cutoff • No feeding logged (${feedingStatus.totalGroups} ${feedingStatus.totalGroups === 1 ? 'group' : 'groups'}${feedingStatus.remainingKg > 0 ? `, ${feedingStatus.remainingKg.toFixed(1)} kg remaining` : ''})`
+            : `Past 6:00 PM cutoff • ${feedingStatus.fedGroups} of ${feedingStatus.totalGroups} fed${feedingStatus.remainingKg > 0 ? ` (${feedingStatus.remainingKg.toFixed(1)} kg remaining)` : ''}`,
+          targetTab: 'growth',
+          level: 'high',
+          icon: Wheat,
+        }]
+      : []),
     ...(isAdmin
       ? pendingApprovalsList.slice(0, 5).map((reqItem) => ({
           id: `approval_${reqItem.id}`,
@@ -965,12 +1227,17 @@ export default function Dashboard({ scrollToSection, loggedInUser, onLogout }) {
       level: a.severity === 'high' ? 'high' : 'medium',
     })),
     ...actionItems
-      .filter(item => !item.completed)
+      .filter(item => (
+        !item.completed &&
+        item.id !== 'missed_feeding_past' &&
+        !(isFeedingExpired && item.id === 'daily_feeding_pinned')
+      ))
       .map(item => ({
         id: `action_${item.id}`,
         title: item.text,
         sub: [item.urgency, item.sub].filter(Boolean).join(' • '),
         targetTab: item.targetTab,
+        targetFeedDate: item.targetFeedDate || null,
         level: String(item.urgency || '').toUpperCase() === 'OVERDUE' ? 'high' : 'normal',
       })),
   ];
@@ -997,7 +1264,7 @@ export default function Dashboard({ scrollToSection, loggedInUser, onLogout }) {
       />
 
       <div className="flex-1 flex flex-col ml-0 lg:ml-64 min-w-0 overflow-hidden">
-        <header className={`sticky top-0 ${notifOpen ? 'z-30' : 'z-10'} h-16 bg-white border-b border-slate-200/80 px-5 lg:px-6 flex items-center justify-between gap-4 shrink-0`}>
+        <header className={`sticky top-0 ${profileMenuOpen || notifOpen ? 'z-30' : 'z-10'} h-16 bg-white border-b border-slate-200/80 px-5 lg:px-6 flex items-center justify-between gap-4 shrink-0`}>
           <div className="flex items-center gap-3 min-w-0">
             <button
               className="lg:hidden p-2 rounded-lg text-slate-500 hover:bg-slate-50 cursor-pointer"
@@ -1024,7 +1291,7 @@ export default function Dashboard({ scrollToSection, loggedInUser, onLogout }) {
             <div className="relative" ref={notifRef}>
               <button
                 type="button"
-                onClick={() => setNotifOpen(prev => !prev)}
+                onClick={() => { setNotifOpen(prev => !prev); setProfileMenuOpen(false); }}
                 className={`relative p-2 rounded-xl transition-colors cursor-pointer ${notifOpen ? 'bg-slate-100 text-slate-800' : 'text-slate-500 hover:text-slate-800 hover:bg-slate-100'}`}
                 aria-label="Notifications"
                 aria-expanded={notifOpen}
@@ -1063,7 +1330,7 @@ export default function Dashboard({ scrollToSection, loggedInUser, onLogout }) {
                   ) : (
                     <div className="max-h-[420px] overflow-y-auto divide-y divide-slate-100">
                       {notifications.map((n) => {
-                        const NIcon = getModuleIcon(n.targetTab);
+                        const NIcon = n.icon || getModuleIcon(n.targetTab);
                         const isRead = readNotifIds.includes(n.id);
                         return (
                           <button
@@ -1072,12 +1339,16 @@ export default function Dashboard({ scrollToSection, loggedInUser, onLogout }) {
                             onClick={() => {
                               markNotifRead(n.id);
                               setNotifOpen(false);
-                              if (n.targetTab) setActiveTab(n.targetTab);
+                              navigateWithOptionalFeedDate(n.targetTab, n.targetFeedDate);
                             }}
                             className={`w-full flex items-start gap-3 px-4 py-3 text-left transition-colors cursor-pointer ${isRead ? 'bg-white hover:bg-slate-50' : 'bg-rose-50/40 hover:bg-rose-50/70'}`}
                           >
-                            <div className="w-8 h-8 rounded-lg shrink-0 flex items-center justify-center bg-slate-100/80 text-slate-600">
-                              <NIcon className="w-4 h-4" />
+                            <div className={`w-8 h-8 rounded-lg shrink-0 flex items-center justify-center ${
+                              n.level === 'high' && !isRead
+                                ? 'bg-rose-50 text-rose-700 border border-rose-200/70'
+                                : 'bg-slate-100/80 text-slate-600'
+                            }`}>
+                              <NIcon className="w-4 h-4" aria-hidden="true" />
                             </div>
                             <div className="flex-1 min-w-0">
                               <p className={`text-xs truncate ${isRead ? 'font-semibold text-slate-600' : 'font-bold text-slate-900'}`}>
@@ -1105,18 +1376,72 @@ export default function Dashboard({ scrollToSection, loggedInUser, onLogout }) {
 
             <div className="hidden sm:block h-6 w-px bg-slate-200/80" aria-hidden="true" />
 
-            <div className="flex items-center gap-2.5 pl-1" id="header-profile-badge">
-              <div className="w-9 h-9 rounded-xl bg-emerald-600 text-white font-bold text-sm flex items-center justify-center shrink-0 shadow-xs shadow-emerald-600/20 select-none">
-                {getInitials()}
-              </div>
-              <div className="hidden sm:block min-w-0 text-left">
-                <p className="text-xs font-bold text-slate-800 truncate max-w-[140px] leading-tight" title={getDisplayName() || 'Staff'}>
-                  {getDisplayName() || 'Staff'}
-                </p>
-                <p className="text-[10px] text-slate-400 font-semibold tracking-wide truncate mt-0.5">
-                  {getUserRole()?.toLowerCase() === 'admin' ? 'Administrator' : 'Staff Portal'}
-                </p>
-              </div>
+            <div className="relative" ref={profileMenuRef}>
+              <button
+                type="button"
+                id="header-profile-menu-btn"
+                onClick={() => { setProfileMenuOpen(prev => !prev); setNotifOpen(false); }}
+                aria-expanded={profileMenuOpen}
+                aria-haspopup="menu"
+                aria-label="Account menu"
+                className={`min-h-[44px] flex items-center gap-2.5 p-1 pr-2 rounded-xl border transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-700 ${
+                  profileMenuOpen
+                    ? 'bg-slate-50 border-slate-300'
+                    : 'border-transparent hover:bg-slate-50 hover:border-slate-200 active:bg-slate-100'
+                }`}
+              >
+                <div className="w-9 h-9 rounded-xl bg-emerald-700 text-white font-bold text-sm flex items-center justify-center shrink-0 select-none">
+                  {getInitials()}
+                </div>
+                <div className="hidden sm:block min-w-0 text-left">
+                  <p className="text-xs font-bold text-slate-900 truncate max-w-[140px] leading-tight" title={getDisplayName() || 'Staff'}>
+                    {getDisplayName() || 'Staff'}
+                  </p>
+                  <p className="text-[11px] text-slate-600 font-medium tracking-wide truncate mt-0.5">
+                    {getUserRole()?.toLowerCase() === 'admin' ? 'Administrator' : 'Staff Portal'}
+                  </p>
+                </div>
+                <ChevronDown
+                  aria-hidden="true"
+                  className={`w-3.5 h-3.5 text-slate-600 shrink-0 transition-transform duration-200 motion-reduce:transition-none ${
+                    profileMenuOpen ? 'rotate-180 text-slate-900' : ''
+                  }`}
+                />
+              </button>
+
+              {profileMenuOpen && (
+                <div
+                  role="menu"
+                  aria-labelledby="header-profile-menu-btn"
+                  className="absolute right-0 mt-2 w-60 rounded-2xl bg-white border border-slate-200 shadow-lg shadow-slate-900/10 py-1.5 z-50 origin-top-right"
+                >
+                  <div className="px-3.5 py-2.5 border-b border-slate-100">
+                    <p className="text-xs font-bold text-slate-900 truncate">
+                      {getDisplayName() || 'Staff'}
+                    </p>
+                    <p className="text-xs font-medium text-slate-600 truncate mt-0.5">
+                      {typeof loggedInUser === 'object' && loggedInUser?.email
+                        ? loggedInUser.email
+                        : (getUserRole()?.toLowerCase() === 'admin' ? 'Administrator' : 'Staff Portal')}
+                    </p>
+                  </div>
+                  <div className="p-1.5">
+                    <button
+                      type="button"
+                      role="menuitem"
+                      id="header-change-password-btn"
+                      onClick={() => {
+                        setProfileMenuOpen(false);
+                        setIsChangePasswordOpen(true);
+                      }}
+                      className="w-full min-h-[44px] flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-semibold text-slate-700 hover:bg-emerald-50 hover:text-emerald-800 active:bg-emerald-100/70 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-700"
+                    >
+                      <KeyRound className="w-4 h-4 shrink-0" aria-hidden="true" />
+                      <span>Change Password</span>
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         </header>
@@ -1369,7 +1694,7 @@ export default function Dashboard({ scrollToSection, loggedInUser, onLogout }) {
                             return (
                               <div
                                 key={item.id}
-                                onClick={() => item.targetTab && setActiveTab(item.targetTab)}
+                                onClick={() => navigateWithOptionalFeedDate(item.targetTab, item.targetFeedDate)}
                                 className="group w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl bg-white border border-slate-200/80 shadow-2xs hover:shadow-xs hover:border-emerald-300 transition-all cursor-pointer text-left"
                               >
                                 <div className="w-8 h-8 rounded-lg shrink-0 flex items-center justify-center bg-slate-100/80 text-slate-600 group-hover:bg-slate-200/70 group-hover:text-slate-900 transition-colors">
@@ -1799,13 +2124,13 @@ export default function Dashboard({ scrollToSection, loggedInUser, onLogout }) {
 
               {activeTab === 'approvals' && isAdmin && (
                 <main>
-                  <Approvals loggedInUser={loggedInUser} onQueueChanged={loadApprovalSummary} />
+                  <Approvals loggedInUser={loggedInUser} onQueueChanged={() => loadApprovalSummary({ force: true })} />
                 </main>
               )}
 
               {activeTab === 'my_submissions' && !isAdmin && (
                 <main>
-                  <MySubmissions loggedInUser={loggedInUser} onQueueChanged={loadApprovalSummary} />
+                  <MySubmissions loggedInUser={loggedInUser} onQueueChanged={() => loadApprovalSummary({ force: true })} />
                 </main>
               )}
 
@@ -1876,6 +2201,12 @@ export default function Dashboard({ scrollToSection, loggedInUser, onLogout }) {
           )}
         </div>
       </div>
+
+      <ChangePasswordModal
+        isOpen={isChangePasswordOpen}
+        onClose={() => setIsChangePasswordOpen(false)}
+        loggedInUser={loggedInUser}
+      />
     </div>
   );
 }

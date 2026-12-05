@@ -12,26 +12,9 @@ import {
 } from 'lucide-react';
 import { supabase } from '../supabaseClient';
 import useModalAnimation from '../hooks/useModalAnimation';
+import { calcPasswordStrength, PASSWORD_REQUIREMENTS } from '../utils/passwordStrength';
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-
-function calcStrength(password) {
-  const checks = {
-    minLength: password.length >= 8,
-    hasNumber: /\d/.test(password),
-    hasUppercase: /[A-Z]/.test(password),
-    hasSpecialChar: /[!@#$%^&*()_+\-=[\]{};':"\\|,.<>/?]/.test(password),
-  };
-  const score = Object.values(checks).filter(Boolean).length;
-  const levels = [
-    { label: 'Too Weak', color: '#b91c1c', pct: 15 },
-    { label: 'Weak', color: '#c2410c', pct: 30 },
-    { label: 'Fair', color: '#a16207', pct: 55 },
-    { label: 'Good', color: '#1d4ed8', pct: 75 },
-    { label: 'Strong', color: '#047857', pct: 100 },
-  ];
-  return { checks, score, ...(levels[score] ?? levels[0]) };
-}
 
 function Req({ met, label }) {
   return (
@@ -261,17 +244,17 @@ export default function UpdatePasswordModal({
     }
   };
 
-  const strength = calcStrength(newPassword);
+  const strength = calcPasswordStrength(newPassword);
   const pwErrors = {};
 
   if (!newPassword) {
     pwErrors.newPassword = 'New password is required.';
+  } else if (oldPassword && newPassword === oldPassword) {
+    pwErrors.newPassword = 'You cannot reuse your previous password.';
   } else if (newPassword.length < 8) {
     pwErrors.newPassword = 'Password must be at least 8 characters.';
   } else if (strength.score < 4) {
     pwErrors.newPassword = 'Your password must satisfy all security requirements listed below.';
-  } else if (oldPassword && newPassword === oldPassword) {
-    pwErrors.newPassword = 'You cannot reuse your most recent password.';
   }
 
   if (!confirmPassword) {
@@ -301,6 +284,8 @@ export default function UpdatePasswordModal({
         if (lower.includes('auth session missing') || lower.includes('session')) {
           setSessionExpired(true);
           setServerError('Your password reset link has expired or is invalid. Please request a new reset link.');
+        } else if (error.code === 'same_password' || lower.includes('different from the old')) {
+          setServerError('You cannot reuse your previous password. Please choose a different one.');
         } else {
           setServerError(error.message);
         }
@@ -639,10 +624,9 @@ export default function UpdatePasswordModal({
                       </div>
                     </div>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-2">
-                      <Req met={strength.checks.minLength} label="Min. 8 characters" />
-                      <Req met={strength.checks.hasUppercase} label="One uppercase letter" />
-                      <Req met={strength.checks.hasNumber} label="One number" />
-                      <Req met={strength.checks.hasSpecialChar} label="One special character" />
+                      {PASSWORD_REQUIREMENTS.map(({ key, label }) => (
+                        <Req key={key} met={strength.checks[key]} label={label} />
+                      ))}
                     </div>
                   </div>
                 </div>

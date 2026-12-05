@@ -555,8 +555,18 @@ router.get('/api/pigs', verifyAuth, async (req, res) => {
       merged = merged.filter(i => (i.breed_id && i.breed_id === breed) || (i.breed && i.breed.toLowerCase() === breed.toLowerCase()));
     }
 
-    // Default Order: Most Recently Added First (created_at DESC, then date DESC, tie-break by tag)
+    // Default Order: Sick swine first (then Quarantine), followed by Most Recently Added First
+    const getStatusPriority = (record) => {
+      const st = (record.status || '').trim().toLowerCase();
+      if (st === 'sick') return 0;
+      if (st === 'quarantine') return 1;
+      return 2;
+    };
+
     merged.sort((a, b) => {
+      const priorityDiff = getStatusPriority(a) - getStatusPriority(b);
+      if (priorityDiff !== 0) return priorityDiff;
+
       const timeA = a.created_at ? new Date(a.created_at).getTime() : 0;
       const timeB = b.created_at ? new Date(b.created_at).getTime() : 0;
       if (timeB !== timeA) return timeB - timeA;
